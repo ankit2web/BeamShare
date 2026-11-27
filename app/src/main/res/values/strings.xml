@@ -1,0 +1,35 @@
+<resources>
+    <string name="app_name">BeamDrop</string>
+    <string name="app_tagline">Zero-Backend Encrypted P2P File Sharing</string>
+    <string name="hero_illustration_desc">Peer-to-peer encrypted transfer illustration</string>
+    <string name="create_session">Create Session</string>
+    <string name="create_session_desc">Generate QR #1 &amp; wait for peer answer</string>
+    <string name="join_session">Join Session</string>
+    <string name="join_session_desc">Scan peer QR #1 &amp; generate QR #2</string>
+    <string name="copy_code">Copy Code</string>
+    <string name="code_copied">Session code copied to clipboard</string>
+    <string name="paste_code">Paste Code</string>
+    <string name="scan_qr_code">Scan QR Code</string>
+    <string name="scan_answer_qr">Scan Peer\'s Answer QR #2</string>
+    <string name="paste_answer_code">Paste Peer\'s Answer Code</string>
+    <string name="disconnect">Disconnect</string>
+    <string name="send_files">Send</string>
+    <string name="browse_storage">Browse Storage</string>
+    <string name="grant_permission">Grant Media Access</string>
+    <string name="grant_camera_permission">Grant Camera Permission</string>
+    <string name="pick_via_system">Pick Files Without Permission</string>
+    <string name="tab_images">Images</string>
+    <string name="tab_videos">Videos</string>
+    <string name="tab_apks">APKs</string>
+    <string name="tab_docs">Docs</string>
+    <string name="tab_audio">Audio</string>
+    <string name="notification_channel_name">P2P File Transfers</string>
+    <string name="notification_channel_desc">Keeps encrypted peer-to-peer WebRTC file transfers active in the background</string>
+    <string name="service_notification_title">BeamDrop P2P Tunnel Active</string>
+    <string name="service_notification_idle">Encrypted peer-to-peer connection ready</string>
+    <string name="e2ee_badge">AES-256-GCM E2EE</string>
+    <string name="back">Back</string>
+    <string name="clear_selection">Clear selection</string>
+    <string name="transfers_title">Active &amp; Recent Transfers</string>
+    <string name="saved_to_downloads">Saved to Downloads/P2PShare</string>
+</resources>
