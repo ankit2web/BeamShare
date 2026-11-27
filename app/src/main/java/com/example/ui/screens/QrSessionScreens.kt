@@ -206,7 +206,7 @@ fun HostOfferQrScreen(
     if (showPasteDialog) {
         PasteSessionCodeDialog(
             title = "Paste Peer's Answer Code (#2)",
-            hint = "Paste the BD1:... code copied from Device B",
+            hint = "Paste the BD2:... code copied from Device B",
             onDismiss = { showPasteDialog = false },
             onSubmit = { pasted ->
                 showPasteDialog = false
@@ -370,11 +370,12 @@ private fun QrCardContainer(
 ) {
     var qrBitmap by remember(codeText) { mutableStateOf<ImageBitmap?>(null) }
     var qrError by remember(codeText) { mutableStateOf<String?>(null) }
+    var expandedFullscreen by remember { mutableStateOf(false) }
 
     LaunchedEffect(codeText) {
         qrError = null
         qrBitmap = runCatching {
-            QrCodeGenerator.generateQrBitmap(codeText, sizePx = 900)
+            QrCodeGenerator.generateQrBitmap(codeText, targetSizePx = 1000)
         }.onFailure { err ->
             qrError = err.message ?: "QR too dense — use Copy Code below"
         }.getOrNull()
@@ -387,14 +388,15 @@ private fun QrCardContainer(
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
-            modifier = Modifier.padding(18.dp),
+            modifier = Modifier.padding(12.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // Pure white quiet-zone container for crisp camera QR scanning in dark or light mode
+            // Pure white quiet-zone container for crisp camera QR scanning; tap to expand full-screen
             Surface(
                 shape = RoundedCornerShape(18.dp),
                 color = Color.White,
+                onClick = { if (qrBitmap != null) expandedFullscreen = true },
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(1f)
@@ -402,7 +404,7 @@ private fun QrCardContainer(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(14.dp),
+                        .padding(10.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     val bmp = qrBitmap
@@ -411,7 +413,8 @@ private fun QrCardContainer(
                         bmp != null -> {
                             Image(
                                 bitmap = bmp,
-                                contentDescription = "Session QR Code",
+                                contentDescription = "Session QR Code — tap to expand",
+                                filterQuality = androidx.compose.ui.graphics.FilterQuality.None,
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .testTag("session_qr_image")
@@ -433,10 +436,47 @@ private fun QrCardContainer(
             }
 
             Text(
-                text = badgeText,
+                text = "$badgeText • Tap QR to enlarge",
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.primary
+                color = MaterialTheme.colorScheme.primary,
+                textAlign = TextAlign.Center
             )
+        }
+    }
+
+    if (expandedFullscreen && qrBitmap != null) {
+        androidx.compose.ui.window.Dialog(
+            onDismissRequest = { expandedFullscreen = false },
+            properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.White)
+                    .padding(16.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Image(
+                        bitmap = qrBitmap!!,
+                        contentDescription = "Fullscreen Session QR Code",
+                        filterQuality = androidx.compose.ui.graphics.FilterQuality.None,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(1f)
+                    )
+                    FilledTonalButton(
+                        onClick = { expandedFullscreen = false },
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Text("Close Fullscreen")
+                    }
+                }
+            }
         }
     }
 }
@@ -550,7 +590,7 @@ fun PasteSessionCodeDialog(
                 OutlinedTextField(
                     value = text,
                     onValueChange = { text = it },
-                    placeholder = { Text("BD1:H4sI...") },
+                    placeholder = { Text("BD2:...") },
                     minLines = 3,
                     maxLines = 5,
                     textStyle = MaterialTheme.typography.labelSmall,

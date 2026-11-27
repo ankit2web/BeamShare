@@ -1,13 +1,18 @@
 package com.example.crypto
 
 import android.util.Base64
+import java.math.BigInteger
 import java.nio.ByteBuffer
 import java.security.KeyFactory
 import java.security.KeyPair
 import java.security.KeyPairGenerator
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
+import java.security.spec.ECParameterSpec
+import java.security.spec.ECPoint
+import java.security.spec.ECPublicKeySpec
 import java.security.spec.X509EncodedKeySpec
 import javax.crypto.Cipher
 import javax.crypto.KeyAgreement
@@ -18,8 +23,8 @@ import javax.crypto.spec.SecretKeySpec
 
 /**
  * End-to-End Encryption manager using ephemeral ECDH (secp256r1) key agreement + HKDF-SHA256
- * to derive a 256-bit AES-GCM session key. Every control JSON frame and every 64 KB binary file
- * chunk crossing the WebRTC DataChannel is encrypted with a fresh 96-bit IV and 128-bit GCM auth tag.
+ * to derive a 256-bit AES-GCM session key. Uses SEC1 33-byte compressed EC public keys so QR
+ * handshake codes stay compact and easy to scan.
  */
 class E2eeCryptoManager {
 
@@ -32,6 +37,66 @@ class E2eeCryptoManager {
         private const val SALT_LENGTH_BYTES = 16
         private const val AES_KEY_LENGTH_BYTES = 32
         private const val HKDF_INFO = "BeamDrop-E2EE-AES256-GCM-v1"
+
+        // NIST P-256 (secp256r1) prime field parameters for SEC1 point decompression
+        private val P256_P = BigInteger("FFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF", 16)
+        private val P256_A = P256_P.subtract(BigInteger.valueOf(3))
+        private val P256_B = BigInteger("5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B", 16)
+        private val P256_SQRT_EXP = P256_P.add(BigInteger.ONE).shiftRight(2) // (p + 1) / 4 since p ≡ 3 (mod 4)
+        private val THREE = BigInteger.valueOf(3)
+
+        /**
+         * Encodes a NIST P-256 ECPublicKey as a 33-byte SEC1 compressed point:
+         * [0x02 if Y is even else 0x03][32-byte big-endian X].
+         */
+        fun compressPublicKey(publicKey: ECPublicKey): ByteArray {
+            val point = publicKey.w
+            val xBytes = toFixedLength32(point.affineX)
+            val prefix: Byte = if (point.affineY.testBit(0)) 0x03 else 0x02
+            return ByteArray(33).apply {
+                this[0] = prefix
+                System.arraycopy(xBytes, 0, this, 1, 32)
+            }
+        }
+
+        /**
+         * Decodes either a 33-byte SEC1 compressed P-256 point OR a standard X.509 DER key.
+         */
+        fun decodePublicKey(keyBytes: ByteArray, curveParams: ECParameterSpec): ECPublicKey {
+            val kf = KeyFactory.getInstance("EC")
+            if (keyBytes.size == 33 && (keyBytes[0] == 0x02.toByte() || keyBytes[0] == 0x03.toByte())) {
+                val isOdd = keyBytes[0] == 0x03.toByte()
+                val x = BigInteger(1, keyBytes.copyOfRange(1, 33))
+                require(x < P256_P) { "EC point X out of range" }
+                // y^2 = x^3 + ax + b (mod p)
+                val rhs = x.modPow(THREE, P256_P)
+                    .add(P256_A.multiply(x))
+                    .add(P256_B)
+                    .mod(P256_P)
+                val yCandidate = rhs.modPow(P256_SQRT_EXP, P256_P)
+                require(yCandidate.modPow(BigInteger.TWO, P256_P) == rhs) {
+                    "Invalid P-256 compressed public key point"
+                }
+                val y = if (yCandidate.testBit(0) == isOdd) yCandidate else P256_P.subtract(yCandidate)
+                val spec = ECPublicKeySpec(ECPoint(x, y), curveParams)
+                return kf.generatePublic(spec) as ECPublicKey
+            }
+            return kf.generatePublic(X509EncodedKeySpec(keyBytes)) as ECPublicKey
+        }
+
+        private fun toFixedLength32(value: BigInteger): ByteArray {
+            val raw = value.toByteArray()
+            val out = ByteArray(32)
+            if (raw.size == 32) {
+                System.arraycopy(raw, 0, out, 0, 32)
+            } else if (raw.size > 32) {
+                // Strip leading sign byte
+                System.arraycopy(raw, raw.size - 32, out, 0, 32)
+            } else {
+                System.arraycopy(raw, 0, out, 32 - raw.size, raw.size)
+            }
+            return out
+        }
     }
 
     private val secureRandom = SecureRandom()
@@ -46,8 +111,8 @@ class E2eeCryptoManager {
         private set
 
     /**
-     * Generates a fresh ephemeral EC P-256 keypair (and optional random salt for the Host role).
-     * Returns Base64(NO_WRAP) strings to embed directly in the out-of-band QR handshake.
+     * Generates a fresh ephemeral EC P-256 keypair (and optional 16-byte random salt for Host).
+     * Returns Base64(NO_WRAP) strings of the 33-byte SEC1 compressed public key and optional salt.
      */
     fun initializeSession(generateSalt: Boolean): Pair<String, String?> {
         val keyPairGen = KeyPairGenerator.getInstance("EC")
@@ -57,7 +122,8 @@ class E2eeCryptoManager {
         sessionKey = null
         safetyFingerprint = ""
 
-        val pubKeyBase64 = Base64.encodeToString(kp.public.encoded, Base64.NO_WRAP)
+        val compressedPub = compressPublicKey(kp.public as ECPublicKey)
+        val pubKeyBase64 = Base64.encodeToString(compressedPub, Base64.NO_WRAP)
         val saltBase64 = if (generateSalt) {
             val salt = ByteArray(SALT_LENGTH_BYTES).also { secureRandom.nextBytes(it) }
             localSalt = salt
@@ -70,8 +136,8 @@ class E2eeCryptoManager {
     }
 
     /**
-     * Completes ECDH key agreement with the remote peer's X.509 public key and derives the
-     * 256-bit AES-GCM session key via HKDF-SHA256.
+     * Completes ECDH key agreement with the remote peer's public key (33-byte SEC1 compressed or
+     * X.509 DER) and derives the 256-bit AES-GCM session key via HKDF-SHA256.
      */
     fun deriveSharedKey(remotePublicKeyBase64: String, remoteSaltBase64: String? = null) {
         val kp = localKeyPair ?: throw IllegalStateException("Local ECDH keypair not initialized")
@@ -82,8 +148,8 @@ class E2eeCryptoManager {
         }
 
         val remoteKeyBytes = Base64.decode(remotePublicKeyBase64, Base64.NO_WRAP)
-        val remotePublicKey = KeyFactory.getInstance("EC")
-            .generatePublic(X509EncodedKeySpec(remoteKeyBytes))
+        val curveParams = (kp.public as ECPublicKey).params
+        val remotePublicKey = decodePublicKey(remoteKeyBytes, curveParams)
 
         val keyAgreement = KeyAgreement.getInstance("ECDH")
         keyAgreement.init(kp.private)
@@ -97,11 +163,81 @@ class E2eeCryptoManager {
             length = AES_KEY_LENGTH_BYTES
         )
 
-        // Wipe intermediate shared secret bytes
         sharedSecret.fill(0)
 
         sessionKey = SecretKeySpec(derivedKeyBytes, "AES")
         safetyFingerprint = computeSafetyFingerprint(derivedKeyBytes)
+    }
+
+    /**
+     * Completes ECDH key agreement for 4-digit PIN signaling by binding the shared Workspace
+     * Topic Secret, 4-digit PIN, and per-session nonce into the HKDF-SHA256 salt.
+     */
+    fun deriveSharedKeyWithPinSecret(
+        remotePublicKeyBase64: String,
+        topicSecret: String,
+        pin: String,
+        sessionNonceBase64: String
+    ) {
+        val kp = localKeyPair ?: throw IllegalStateException("Local ECDH keypair not initialized")
+        val saltInput = "beamdrop:hkdf-salt:v1:${topicSecret.trim()}:${pin.trim()}:$sessionNonceBase64"
+        val salt = MessageDigest.getInstance("SHA-256").digest(saltInput.toByteArray(Charsets.UTF_8))
+
+        val remoteKeyBytes = Base64.decode(remotePublicKeyBase64, Base64.NO_WRAP)
+        val curveParams = (kp.public as ECPublicKey).params
+        val remotePublicKey = decodePublicKey(remoteKeyBytes, curveParams)
+
+        val keyAgreement = KeyAgreement.getInstance("ECDH")
+        keyAgreement.init(kp.private)
+        keyAgreement.doPhase(remotePublicKey, true)
+        val sharedSecret = keyAgreement.generateSecret()
+
+        val derivedKeyBytes = hkdfSha256(
+            ikm = sharedSecret,
+            salt = salt,
+            info = HKDF_INFO.toByteArray(Charsets.UTF_8),
+            length = AES_KEY_LENGTH_BYTES
+        )
+
+        sharedSecret.fill(0)
+
+        sessionKey = SecretKeySpec(derivedKeyBytes, "AES")
+        safetyFingerprint = computeSafetyFingerprint(derivedKeyBytes)
+    }
+
+    /**
+     * Encrypts a signaling SDP string (OFFER or ANSWER) with AES-256-GCM before transmitting
+     * over ntfy.sh so the signaling relay never sees plaintext IPs, ICE credentials, or SDP data.
+     */
+    fun encryptSignalingPayload(plainText: String, aadLabel: String): String {
+        val key = sessionKey ?: throw IllegalStateException("E2EE session key not established")
+        val iv = ByteArray(GCM_IV_LENGTH_BYTES).also { secureRandom.nextBytes(it) }
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(GCM_TAG_LENGTH_BITS, iv))
+        cipher.updateAAD(aadLabel.toByteArray(Charsets.UTF_8))
+        val cipherText = cipher.doFinal(plainText.toByteArray(Charsets.UTF_8))
+
+        val combined = ByteArray(iv.size + cipherText.size)
+        System.arraycopy(iv, 0, combined, 0, iv.size)
+        System.arraycopy(cipherText, 0, combined, iv.size, cipherText.size)
+        return Base64.encodeToString(combined, Base64.NO_WRAP)
+    }
+
+    /**
+     * Decrypts and authenticates an AES-256-GCM signaling SDP payload received via ntfy.sh.
+     */
+    fun decryptSignalingPayload(encodedCipherText: String, aadLabel: String): String {
+        val key = sessionKey ?: throw IllegalStateException("E2EE session key not established")
+        val raw = Base64.decode(encodedCipherText, Base64.NO_WRAP)
+        require(raw.size > GCM_IV_LENGTH_BYTES + 16) { "Encrypted signaling payload too short" }
+        val iv = raw.copyOfRange(0, GCM_IV_LENGTH_BYTES)
+        val cipherText = raw.copyOfRange(GCM_IV_LENGTH_BYTES, raw.size)
+
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_LENGTH_BITS, iv))
+        cipher.updateAAD(aadLabel.toByteArray(Charsets.UTF_8))
+        val plain = cipher.doFinal(cipherText)
+        return String(plain, Charsets.UTF_8)
     }
 
     fun isReady(): Boolean = sessionKey != null
@@ -109,7 +245,6 @@ class E2eeCryptoManager {
     /**
      * Encrypts a UTF-8 JSON control message.
      * Wire format: [0x01][12-byte IV][ciphertext + 16-byte GCM tag]
-     * AAD: [0x01]
      */
     fun encryptControlJson(json: String): ByteArray {
         val key = sessionKey ?: throw IllegalStateException("E2EE session key not established")
@@ -131,7 +266,6 @@ class E2eeCryptoManager {
     /**
      * Encrypts a single 64 KB binary file chunk.
      * Wire format: [0x02][1-byte fileIdLen][fileId UTF-8][4-byte chunkIndex][12-byte IV][ciphertext + 16-byte tag]
-     * AAD: [0x02 || fileId UTF-8 || 4-byte chunkIndex]
      */
     fun encryptFileChunk(fileId: String, chunkIndex: Int, plainChunk: ByteArray, length: Int = plainChunk.size): ByteArray {
         val key = sessionKey ?: throw IllegalStateException("E2EE session key not established")
@@ -162,7 +296,6 @@ class E2eeCryptoManager {
 
     /**
      * Decrypts and authenticates an incoming WebRTC DataChannel binary frame.
-     * Throws AEADBadTagException if tampered or corrupted.
      */
     fun decryptFrame(rawFrame: ByteArray): DecryptedFrame {
         val key = sessionKey ?: throw IllegalStateException("E2EE session key not established")

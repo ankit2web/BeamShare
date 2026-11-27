@@ -254,6 +254,100 @@ class WebRtcManager(
         }
     }
 
+    /**
+     * Automated PIN Signaling (Host): Creates PeerConnection & DataChannel without clearing the
+     * already-derived ECDH key, gathers ICE candidates, and returns the raw Offer SDP to encrypt.
+     */
+    suspend fun createRawOfferForSignaling(): Result<String> = withContext(Dispatchers.Default) {
+        runCatching {
+            resetInternal(clearCrypto = false)
+            currentRole = PeerRole.HOST
+            _connectionState.value = WebRtcConnectionState.Connecting(cryptoManager.safetyFingerprint)
+
+            iceGatheringCompleteDeferred = CompletableDeferred()
+            gatheredCandidateCount = 0
+
+            val pc = createPeerConnection()
+            peerConnection = pc
+
+            val dcInit = DataChannel.Init().apply {
+                ordered = true
+                negotiated = false
+            }
+            val channel = pc.createDataChannel(DATA_CHANNEL_LABEL, dcInit)
+                ?: throw IllegalStateException("Failed to create RTCDataChannel")
+            attachDataChannel(channel)
+
+            val offer = createOfferSuspend(pc)
+            setLocalDescriptionSuspend(pc, offer)
+
+            withTimeoutOrNull(ICE_GATHERING_TIMEOUT_MS) {
+                iceGatheringCompleteDeferred?.await()
+            }
+
+            pc.localDescription?.description
+                ?: throw IllegalStateException("Local Offer SDP is null after ICE gathering")
+        }.onFailure { err ->
+            Log.e(TAG, "createRawOfferForSignaling failed", err)
+            _connectionState.value = WebRtcConnectionState.Error(err.message ?: "Failed to create WebRTC Offer")
+        }
+    }
+
+    /**
+     * Automated PIN Signaling (Joiner): Sets decrypted remote Offer SDP, gathers ICE candidates,
+     * and returns the raw Answer SDP to encrypt and publish back to ntfy.
+     */
+    suspend fun createRawAnswerForSignaling(remoteOfferSdp: String): Result<String> = withContext(Dispatchers.Default) {
+        runCatching {
+            resetInternal(clearCrypto = false)
+            currentRole = PeerRole.JOINER
+            _connectionState.value = WebRtcConnectionState.Connecting(cryptoManager.safetyFingerprint)
+
+            iceGatheringCompleteDeferred = CompletableDeferred()
+            gatheredCandidateCount = 0
+
+            val pc = createPeerConnection()
+            peerConnection = pc
+
+            val remoteSdp = SessionDescription(SessionDescription.Type.OFFER, remoteOfferSdp)
+            setRemoteDescriptionSuspend(pc, remoteSdp)
+
+            val answer = createAnswerSuspend(pc)
+            setLocalDescriptionSuspend(pc, answer)
+
+            withTimeoutOrNull(ICE_GATHERING_TIMEOUT_MS) {
+                iceGatheringCompleteDeferred?.await()
+            }
+
+            pc.localDescription?.description
+                ?: throw IllegalStateException("Local Answer SDP is null after ICE gathering")
+        }.onFailure { err ->
+            Log.e(TAG, "createRawAnswerForSignaling failed", err)
+            _connectionState.value = WebRtcConnectionState.Error(err.message ?: "Failed to create WebRTC Answer")
+        }
+    }
+
+    /**
+     * Automated PIN Signaling (Host): Applies decrypted Answer SDP from Joiner so ICE connects.
+     */
+    suspend fun applyRawAnswerForSignaling(remoteAnswerSdp: String): Result<Unit> = withContext(Dispatchers.Default) {
+        runCatching {
+            val pc = peerConnection ?: throw IllegalStateException("No active Host PeerConnection")
+            val remoteAnswer = SessionDescription(SessionDescription.Type.ANSWER, remoteAnswerSdp)
+            setRemoteDescriptionSuspend(pc, remoteAnswer)
+
+            if (isDataChannelOpen()) {
+                _connectionState.value = WebRtcConnectionState.Connected(
+                    role = currentRole,
+                    safetyFingerprint = cryptoManager.safetyFingerprint
+                )
+            }
+        }.onFailure { err ->
+            Log.e(TAG, "applyRawAnswerForSignaling failed", err)
+            _connectionState.value = WebRtcConnectionState.Error(err.message ?: "Failed to apply WebRTC Answer")
+        }
+    }
+
     fun sendBinaryFrame(bytes: ByteArray): Boolean {
         val dc = dataChannel ?: return false
         return try {
@@ -285,7 +379,7 @@ class WebRtcManager(
         _connectionState.value = WebRtcConnectionState.Idle
     }
 
-    private fun resetInternal() {
+    private fun resetInternal(clearCrypto: Boolean = true) {
         iceGatheringCompleteDeferred?.cancel()
         iceGatheringCompleteDeferred = null
         val oldDc = dataChannel
@@ -305,7 +399,9 @@ class WebRtcManager(
         } catch (e: Exception) {
             Log.w(TAG, "Error closing PeerConnection", e)
         }
-        cryptoManager.clear()
+        if (clearCrypto) {
+            cryptoManager.clear()
+        }
         currentRole = PeerRole.NONE
         gatheredCandidateCount = 0
         _bufferedAmountFlow.value = 0L

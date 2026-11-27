@@ -3,6 +3,8 @@ package com.example.ui.screens
 import android.Manifest
 import android.content.pm.PackageManager
 import android.util.Log
+import android.util.Size as AndroidSize
+import android.view.MotionEvent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -10,9 +12,12 @@ import androidx.annotation.OptIn
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ExperimentalGetImage
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.core.LinearEasing
@@ -55,6 +60,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -80,6 +86,7 @@ import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.common.InputImage
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 @Composable
@@ -101,6 +108,7 @@ fun QrScannerScreen(
         )
     }
     var torchEnabled by remember { mutableStateOf(false) }
+    var selectedZoom by remember { mutableFloatStateOf(1.0f) }
     var boundCamera by remember { mutableStateOf<Camera?>(null) }
     var showPasteDialog by remember { mutableStateOf(false) }
 
@@ -123,14 +131,16 @@ fun QrScannerScreen(
     ) {
         if (hasCameraPermission) {
             CameraXQrPreview(
-                onCameraBound = { boundCamera = it },
+                onCameraBound = { cam ->
+                    boundCamera = cam
+                    cam.cameraControl.setZoomRatio(selectedZoom)
+                },
                 onQrDetected = onCodeScanned
             )
             ScannerReticleOverlay(
                 accentColor = MaterialTheme.colorScheme.primary
             )
         } else {
-            // Graceful Camera Permission Denied / Emulator Fallback View
             Column(
                 modifier = Modifier
                     .align(Alignment.Center)
@@ -235,40 +245,76 @@ fun QrScannerScreen(
             }
         }
 
-        // Bottom Controls + Paste Fallback (Always Accessible for Emulators & Accessibility)
-        Surface(
-            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
-            color = Color(0xEE0E1729),
-            border = BorderStroke(1.dp, Color(0x33FFFFFF)),
+        // Bottom Controls + Zoom selector + Paste Fallback
+        Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .fillMaxWidth()
+                .fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(horizontal = 20.dp, vertical = 18.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+            if (hasCameraPermission && boundCamera != null) {
+                val maxZoom = boundCamera?.cameraInfo?.zoomState?.value?.maxZoomRatio ?: 2.0f
+                Row(
+                    modifier = Modifier.padding(bottom = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    listOf(1.0f, 1.5f, 2.0f).filter { it <= maxZoom + 0.05f }.forEach { zoom ->
+                        val active = kotlin.math.abs(selectedZoom - zoom) < 0.05f
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = if (active) MaterialTheme.colorScheme.primary else Color(0xBB070D19),
+                            border = BorderStroke(
+                                1.dp,
+                                if (active) MaterialTheme.colorScheme.primary else Color(0x55FFFFFF)
+                            ),
+                            onClick = {
+                                selectedZoom = zoom
+                                boundCamera?.cameraControl?.setZoomRatio(zoom)
+                            }
+                        ) {
+                            Text(
+                                text = if (zoom == 1.0f) "1×" else if (zoom == 2.0f) "2×" else "1.5×",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (active) MaterialTheme.colorScheme.onPrimary else Color.White,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            Surface(
+                shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+                color = Color(0xEE0E1729),
+                border = BorderStroke(1.dp, Color(0x33FFFFFF)),
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Color(0xFFD0DFEF),
-                    textAlign = TextAlign.Center
-                )
-                FilledTonalButton(
-                    onClick = { showPasteDialog = true },
-                    shape = RoundedCornerShape(14.dp),
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(50.dp)
-                        .testTag("scanner_paste_fallback_button")
+                        .navigationBarsPadding()
+                        .padding(horizontal = 20.dp, vertical = 18.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.size(8.dp))
-                    Text("Paste Code Instead")
+                    Text(
+                        text = "$subtitle • Tap screen to focus",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFFD0DFEF),
+                        textAlign = TextAlign.Center
+                    )
+                    FilledTonalButton(
+                        onClick = { showPasteDialog = true },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(50.dp)
+                            .testTag("scanner_paste_fallback_button")
+                    ) {
+                        Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.size(8.dp))
+                        Text("Paste Code Instead")
+                    }
                 }
             }
         }
@@ -323,7 +369,19 @@ private fun CameraXQrPreview(
                     val preview = Preview.Builder().build().also {
                         it.surfaceProvider = previewView.surfaceProvider
                     }
+
+                    // Request HD 1280x720 analysis frames so ML Kit locks onto QR codes quickly
+                    val resolutionSelector = ResolutionSelector.Builder()
+                        .setResolutionStrategy(
+                            ResolutionStrategy(
+                                AndroidSize(1280, 720),
+                                ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                            )
+                        )
+                        .build()
+
                     val imageAnalysis = ImageAnalysis.Builder()
+                        .setResolutionSelector(resolutionSelector)
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                         .build()
                         .also { analysis ->
@@ -359,6 +417,20 @@ private fun CameraXQrPreview(
                         preview,
                         imageAnalysis
                     )
+
+                    // Enable tap-to-focus on preview surface
+                    previewView.setOnTouchListener { v, event ->
+                        if (event.action == MotionEvent.ACTION_UP) {
+                            val point = previewView.meteringPointFactory.createPoint(event.x, event.y)
+                            val action = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF)
+                                .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                                .build()
+                            camera.cameraControl.startFocusAndMetering(action)
+                            v.performClick()
+                        }
+                        true
+                    }
+
                     onCameraBound(camera)
                 } catch (e: Exception) {
                     Log.e("QrScannerScreen", "CameraX bind failed", e)
@@ -385,11 +457,10 @@ private fun ScannerReticleOverlay(accentColor: Color) {
     )
 
     Canvas(modifier = Modifier.fillMaxSize()) {
-        val boxSize = minOf(size.width, size.height) * 0.68f
+        val boxSize = minOf(size.width, size.height) * 0.72f
         val left = (size.width - boxSize) / 2f
-        val top = (size.height - boxSize) / 2.2f
+        val top = (size.height - boxSize) / 2.3f
 
-        // Subtle outer border frame
         drawRoundRect(
             color = accentColor.copy(alpha = 0.85f),
             topLeft = Offset(left, top),
@@ -398,7 +469,6 @@ private fun ScannerReticleOverlay(accentColor: Color) {
             style = Stroke(width = 3.dp.toPx())
         )
 
-        // Animated laser line inside viewfinder
         val lineY = top + 16.dp.toPx() + (boxSize - 32.dp.toPx()) * scanProgress
         drawLine(
             color = accentColor,

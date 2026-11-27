@@ -14,36 +14,48 @@ import kotlinx.coroutines.withContext
 object QrCodeGenerator {
 
     /**
-     * Generates a high-contrast QR Code ImageBitmap using ErrorCorrectionLevel.L to keep
-     * dense compressed WebRTC SDP + ECDH payloads cleanly scannable on mobile screens.
+     * Generates a razor-sharp QR Code ImageBitmap using ErrorCorrectionLevel.L and a 2-module
+     * quiet zone. Renders exact integer pixel blocks with no scaling artifacts so phone cameras
+     * lock onto the QR instantly.
      */
     suspend fun generateQrBitmap(
         content: String,
-        sizePx: Int = 900
+        targetSizePx: Int = 900
     ): ImageBitmap = withContext(Dispatchers.Default) {
         val hints = mapOf(
             EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.L,
-            EncodeHintType.CHARACTER_SET to "UTF-8",
-            EncodeHintType.MARGIN to 1
+            EncodeHintType.MARGIN to 2
         )
+        // Encode at 1px per module first so ZXing outputs the raw module matrix cleanly
         val bitMatrix = QRCodeWriter().encode(
             content,
             BarcodeFormat.QR_CODE,
-            sizePx,
-            sizePx,
+            0,
+            0,
             hints
         )
-        val width = bitMatrix.width
-        val height = bitMatrix.height
-        val pixels = IntArray(width * height)
-        for (y in 0 until height) {
-            val rowOffset = y * width
-            for (x in 0 until width) {
-                pixels[rowOffset + x] = if (bitMatrix[x, y]) Color.BLACK else Color.WHITE
+        val matrixW = bitMatrix.width
+        val matrixH = bitMatrix.height
+        val scale = (targetSizePx / maxOf(matrixW, matrixH)).coerceAtLeast(1)
+        val outW = matrixW * scale
+        val outH = matrixH * scale
+
+        val pixels = IntArray(outW * outH)
+        for (my in 0 until matrixH) {
+            for (mx in 0 until matrixW) {
+                val color = if (bitMatrix[mx, my]) Color.BLACK else Color.WHITE
+                val startY = my * scale
+                val startX = mx * scale
+                for (dy in 0 until scale) {
+                    val rowOffset = (startY + dy) * outW + startX
+                    for (dx in 0 until scale) {
+                        pixels[rowOffset + dx] = color
+                    }
+                }
             }
         }
-        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        bitmap.setPixels(pixels, 0, width, 0, 0, width, height)
+        val bitmap = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        bitmap.setPixels(pixels, 0, outW, 0, 0, outW, outH)
         bitmap.asImageBitmap()
     }
 }

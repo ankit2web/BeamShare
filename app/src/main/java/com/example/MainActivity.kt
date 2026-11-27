@@ -22,7 +22,9 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -38,7 +40,12 @@ import com.example.ui.screens.FileSharingScreen
 import com.example.ui.screens.HomeConnectScreen
 import com.example.ui.screens.HostOfferQrScreen
 import com.example.ui.screens.JoinAnswerQrScreen
+import com.example.ui.screens.OfflineQrChooserSheet
+import com.example.ui.screens.PairingHelpDialog
+import com.example.ui.screens.PinHostScreen
+import com.example.ui.screens.PinJoinScreen
 import com.example.ui.screens.QrScannerScreen
+import com.example.ui.screens.SettingsModalSheet
 import com.example.ui.theme.BeamDropTheme
 
 class MainActivity : ComponentActivity() {
@@ -61,11 +68,17 @@ fun BeamDropApp(
     val context = LocalContext.current
     val currentScreen by viewModel.currentScreen.collectAsStateWithLifecycle()
     val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val pinPairingState by viewModel.pinPairingState.collectAsStateWithLifecycle()
     val mediaState by viewModel.mediaState.collectAsStateWithLifecycle()
     val selectedItems by viewModel.selectedItems.collectAsStateWithLifecycle()
     val transfers by viewModel.transfers.collectAsStateWithLifecycle()
     val showTransfersSheet by viewModel.showTransfersSheet.collectAsStateWithLifecycle()
     val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
+
+    var showSettingsSheet by remember { mutableStateOf(false) }
+    var showHelpDialog by remember { mutableStateOf(false) }
+    var showOfflineQrChooser by remember { mutableStateOf(false) }
 
     val snackbarHostState = remember { SnackbarHostState() }
     val copiedMessage = stringResource(R.string.code_copied)
@@ -101,20 +114,40 @@ fun BeamDropApp(
         ) { screen ->
             when (screen) {
                 AppScreen.HOME -> HomeConnectScreen(
-                    onCreateSession = {
+                    settings = settings,
+                    onHostPinSession = {
                         requestNotificationPermissionIfNeeded()
-                        viewModel.startHostSession()
+                        viewModel.startPinHostSession()
                     },
-                    onJoinSession = {
+                    onJoinPinSession = {
                         requestNotificationPermissionIfNeeded()
-                        viewModel.openJoinScanner()
-                    }
+                        viewModel.openPinJoinScreen()
+                    },
+                    onOpenOfflineQrMode = { showOfflineQrChooser = true },
+                    onOpenSettings = { showSettingsSheet = true },
+                    onOpenHelp = { showHelpDialog = true }
+                )
+
+                AppScreen.PIN_HOST -> PinHostScreen(
+                    pairingState = pinPairingState,
+                    settings = settings,
+                    onBack = viewModel::navigateBack,
+                    onRegeneratePin = viewModel::startPinHostSession,
+                    onPinCopied = { viewModel.showSnackbar("4-digit PIN copied to clipboard") }
+                )
+
+                AppScreen.PIN_JOIN -> PinJoinScreen(
+                    pairingState = pinPairingState,
+                    settings = settings,
+                    onConnectPin = viewModel::connectWithPin,
+                    onRetryReset = viewModel::resetPinJoinToIdle,
+                    onBack = viewModel::navigateBack
                 )
 
                 AppScreen.HOST_QR -> HostOfferQrScreen(
                     connectionState = connectionState,
                     onBack = viewModel::navigateBack,
-                    onRetryCreate = viewModel::startHostSession,
+                    onRetryCreate = viewModel::startHostQrSession,
                     onScanAnswerQr = viewModel::openHostAnswerScanner,
                     onPasteAnswerCode = viewModel::onAnswerCodeCaptured,
                     onCopiedFeedback = { viewModel.showSnackbar(copiedMessage) }
@@ -124,7 +157,7 @@ fun BeamDropApp(
                     title = "Scan Answer QR #2",
                     subtitle = "Point at Device B's screen to complete the encrypted P2P handshake",
                     pasteDialogTitle = "Paste Peer's Answer Code (#2)",
-                    pasteDialogHint = "Paste the BD1:... answer code copied from Device B",
+                    pasteDialogHint = "Paste the BD2:... answer code copied from Device B",
                     onCodeScanned = viewModel::onAnswerCodeCaptured,
                     onBack = viewModel::navigateBack
                 )
@@ -133,7 +166,7 @@ fun BeamDropApp(
                     title = "Scan Offer QR #1",
                     subtitle = "Point at Device A's screen to read the Offer & ECDH public key",
                     pasteDialogTitle = "Paste Host's Offer Code (#1)",
-                    pasteDialogHint = "Paste the BD1:... offer code copied from Device A",
+                    pasteDialogHint = "Paste the BD2:... offer code copied from Device A",
                     onCodeScanned = viewModel::onOfferCodeCaptured,
                     onBack = viewModel::navigateBack
                 )
@@ -141,7 +174,7 @@ fun BeamDropApp(
                 AppScreen.JOIN_QR -> JoinAnswerQrScreen(
                     connectionState = connectionState,
                     onBack = viewModel::navigateBack,
-                    onRescanOffer = viewModel::openJoinScanner,
+                    onRescanOffer = viewModel::openJoinQrScanner,
                     onCopiedFeedback = { viewModel.showSnackbar(copiedMessage) }
                 )
 
@@ -169,6 +202,34 @@ fun BeamDropApp(
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
                 .padding(bottom = 84.dp)
+        )
+    }
+
+    if (showSettingsSheet) {
+        SettingsModalSheet(
+            currentSettings = settings,
+            onGenerateRandomSecret = viewModel::generateRandomTopicSecret,
+            onSave = viewModel::saveSignalingSettings,
+            onCopiedSecret = { viewModel.showSnackbar("Topic Secret copied to clipboard") },
+            onDismiss = { showSettingsSheet = false }
+        )
+    }
+
+    if (showHelpDialog) {
+        PairingHelpDialog(onDismiss = { showHelpDialog = false })
+    }
+
+    if (showOfflineQrChooser) {
+        OfflineQrChooserSheet(
+            onHostQr = {
+                requestNotificationPermissionIfNeeded()
+                viewModel.startHostQrSession()
+            },
+            onJoinQr = {
+                requestNotificationPermissionIfNeeded()
+                viewModel.openJoinQrScanner()
+            },
+            onDismiss = { showOfflineQrChooser = false }
         )
     }
 }
