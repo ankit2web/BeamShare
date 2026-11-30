@@ -41,6 +41,7 @@ class TransferForegroundService : Service() {
         private const val ACTION_START = "com.example.action.START_P2P_SERVICE"
         private const val ACTION_DISCONNECT = "com.example.action.DISCONNECT_P2P"
         private const val WAKELOCK_TIMEOUT_MS = 30 * 60 * 1000L // 30 minutes max
+        private const val MIN_PROGRESS_NOTIFY_INTERVAL_MS = 500L
 
         fun start(context: Context) {
             try {
@@ -130,6 +131,11 @@ class TransferForegroundService : Service() {
     private fun observeSessionAndTransfers(): Job {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         return serviceScope.launch {
+            var lastProgressNotifyMs = 0L
+            var lastProgressFileId: String? = null
+            var lastProgressPct = -1
+            var lastModeKey = ""
+
             combine(
                 P2pSessionController.webRtcManager.connectionState,
                 P2pSessionController.fileTransferManager.transfers
@@ -143,30 +149,49 @@ class TransferForegroundService : Service() {
                 val active = transfers.filter {
                     it.status == TransferStatus.IN_PROGRESS || it.status == TransferStatus.QUEUED
                 }
+                val current = active.firstOrNull()
 
                 when {
-                    active.isNotEmpty() -> {
-                        val current = active.first()
+                    current != null -> {
                         val verb = if (current.direction == TransferDirection.SENDING) "Sending" else "Receiving"
                         val pct = (current.progress * 100).toInt().coerceIn(0, 100)
-                        val title = "$verb ${current.fileName} ($pct%)"
-                        val text = if (active.size > 1) {
-                            "AES-256-GCM encrypted • ${active.size} active transfers"
-                        } else {
-                            "AES-256-GCM encrypted P2P transfer"
+                        val now = System.currentTimeMillis()
+                        val modeKey = "active:${active.size}:${current.fileId}"
+                        val shouldNotify = modeKey != lastModeKey ||
+                            current.fileId != lastProgressFileId ||
+                            pct == 100 ||
+                            (pct != lastProgressPct && now - lastProgressNotifyMs >= MIN_PROGRESS_NOTIFY_INTERVAL_MS)
+
+                        if (shouldNotify) {
+                            lastModeKey = modeKey
+                            lastProgressFileId = current.fileId
+                            lastProgressPct = pct
+                            lastProgressNotifyMs = now
+                            val title = "$verb ${current.fileName} ($pct%)"
+                            val text = if (active.size > 1) {
+                                "AES-256-GCM encrypted • ${active.size} active transfers"
+                            } else {
+                                "AES-256-GCM encrypted P2P transfer"
+                            }
+                            safeNotify(nm, buildNotification(title, text, pct))
                         }
-                        nm.notify(NOTIFICATION_ID, buildNotification(title, text, pct))
                     }
 
                     connState is WebRtcConnectionState.Connected -> {
-                        nm.notify(
-                            NOTIFICATION_ID,
-                            buildNotification(
-                                title = "BeamDrop Connected (${connState.safetyFingerprint})",
-                                content = "Encrypted bidirectional WebRTC tunnel ready",
-                                progressPercent = null
+                        val modeKey = "connected:${connState.safetyFingerprint}"
+                        if (modeKey != lastModeKey) {
+                            lastModeKey = modeKey
+                            lastProgressFileId = null
+                            lastProgressPct = -1
+                            safeNotify(
+                                nm,
+                                buildNotification(
+                                    title = "BeamDrop Connected (${connState.safetyFingerprint})",
+                                    content = "Encrypted bidirectional WebRTC tunnel ready",
+                                    progressPercent = null
+                                )
                             )
-                        )
+                        }
                     }
 
                     connState is WebRtcConnectionState.Idle && hasSeenActiveState -> {
@@ -174,17 +199,31 @@ class TransferForegroundService : Service() {
                     }
 
                     else -> {
-                        nm.notify(
-                            NOTIFICATION_ID,
-                            buildNotification(
-                                title = getString(R.string.service_notification_title),
-                                content = "Pairing peer-to-peer WebRTC tunnel...",
-                                progressPercent = null
+                        val modeKey = "pairing"
+                        if (modeKey != lastModeKey) {
+                            lastModeKey = modeKey
+                            lastProgressFileId = null
+                            lastProgressPct = -1
+                            safeNotify(
+                                nm,
+                                buildNotification(
+                                    title = getString(R.string.service_notification_title),
+                                    content = "Pairing peer-to-peer WebRTC tunnel...",
+                                    progressPercent = null
+                                )
                             )
-                        )
+                        }
                     }
                 }
             }
+        }
+    }
+
+    private fun safeNotify(nm: NotificationManager, notification: Notification) {
+        try {
+            nm.notify(NOTIFICATION_ID, notification)
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to update transfer notification", e)
         }
     }
 

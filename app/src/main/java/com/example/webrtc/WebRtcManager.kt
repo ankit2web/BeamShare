@@ -57,7 +57,7 @@ sealed class WebRtcConnectionState {
 class WebRtcManager(
     private val context: Context,
     private val cryptoManager: E2eeCryptoManager
-) {
+) : DataChannelTransport {
 
     companion object {
         private const val TAG = "WebRtcManager"
@@ -76,10 +76,12 @@ class WebRtcManager(
     val connectionState: StateFlow<WebRtcConnectionState> = _connectionState.asStateFlow()
 
     private val _bufferedAmountFlow = MutableStateFlow(0L)
-    val bufferedAmountFlow: StateFlow<Long> = _bufferedAmountFlow.asStateFlow()
+    override val bufferedAmountFlow: StateFlow<Long> = _bufferedAmountFlow.asStateFlow()
 
     private var peerConnectionFactory: PeerConnectionFactory? = null
     private var peerConnection: PeerConnection? = null
+
+    private val dcLock = Any()
 
     @Volatile
     private var dataChannel: DataChannel? = null
@@ -92,8 +94,8 @@ class WebRtcManager(
 
     private var iceGatheringCompleteDeferred: CompletableDeferred<Unit>? = null
 
-    var onBinaryFrameReceived: ((ByteArray) -> Unit)? = null
-    var onChannelClosed: (() -> Unit)? = null
+    override var onBinaryFrameReceived: ((ByteArray) -> Unit)? = null
+    override var onChannelClosed: (() -> Unit)? = null
 
     private fun ensureFactory(): PeerConnectionFactory {
         if (factoryInitialized.compareAndSet(false, true)) {
@@ -348,30 +350,36 @@ class WebRtcManager(
         }
     }
 
-    fun sendBinaryFrame(bytes: ByteArray): Boolean {
-        val dc = dataChannel ?: return false
-        return try {
-            if (dc.state() != DataChannel.State.OPEN) return false
-            val buffer = DataChannel.Buffer(ByteBuffer.wrap(bytes), true)
-            val ok = dc.send(buffer)
-            _bufferedAmountFlow.value = dc.bufferedAmount()
-            ok
-        } catch (e: Exception) {
-            Log.w(TAG, "sendBinaryFrame failed", e)
-            false
+    override fun sendBinaryFrame(bytes: ByteArray): Boolean {
+        synchronized(dcLock) {
+            val dc = dataChannel ?: return false
+            return try {
+                if (dc.state() != DataChannel.State.OPEN) return false
+                val buffer = DataChannel.Buffer(ByteBuffer.wrap(bytes), true)
+                val ok = dc.send(buffer)
+                _bufferedAmountFlow.value = dc.bufferedAmount()
+                ok
+            } catch (e: Exception) {
+                Log.w(TAG, "sendBinaryFrame failed", e)
+                false
+            }
         }
     }
 
-    fun currentBufferedAmount(): Long = try {
-        dataChannel?.bufferedAmount() ?: 0L
-    } catch (_: Exception) {
-        0L
+    override fun currentBufferedAmount(): Long = synchronized(dcLock) {
+        try {
+            dataChannel?.bufferedAmount() ?: 0L
+        } catch (_: Exception) {
+            0L
+        }
     }
 
-    fun isDataChannelOpen(): Boolean = try {
-        dataChannel?.state() == DataChannel.State.OPEN
-    } catch (_: Exception) {
-        false
+    override fun isDataChannelOpen(): Boolean = synchronized(dcLock) {
+        try {
+            dataChannel?.state() == DataChannel.State.OPEN
+        } catch (_: Exception) {
+            false
+        }
     }
 
     fun disconnect() {
@@ -382,14 +390,16 @@ class WebRtcManager(
     private fun resetInternal(clearCrypto: Boolean = true) {
         iceGatheringCompleteDeferred?.cancel()
         iceGatheringCompleteDeferred = null
-        val oldDc = dataChannel
-        dataChannel = null
-        try {
-            oldDc?.unregisterObserver()
-            oldDc?.close()
-            oldDc?.dispose()
-        } catch (e: Exception) {
-            Log.w(TAG, "Error closing DataChannel", e)
+        synchronized(dcLock) {
+            val oldDc = dataChannel
+            dataChannel = null
+            try {
+                oldDc?.unregisterObserver()
+                oldDc?.close()
+                oldDc?.dispose()
+            } catch (e: Exception) {
+                Log.w(TAG, "Error closing DataChannel", e)
+            }
         }
         val oldPc = peerConnection
         peerConnection = null
@@ -431,9 +441,14 @@ class WebRtcManager(
                             _connectionState.value = WebRtcConnectionState.Connecting(cryptoManager.safetyFingerprint)
                         }
                     }
-                    PeerConnection.IceConnectionState.DISCONNECTED,
+                    PeerConnection.IceConnectionState.DISCONNECTED -> {
+                        // Transient in WebRTC (often occurs briefly under heavy link saturation);
+                        // wait for ICE recovery or terminal FAILED/CLOSED/DataChannel CLOSED.
+                        Log.w(TAG, "ICE temporarily disconnected; awaiting recovery")
+                    }
                     PeerConnection.IceConnectionState.FAILED,
                     PeerConnection.IceConnectionState.CLOSED -> {
+                        _bufferedAmountFlow.value = 0L
                         if (_connectionState.value is WebRtcConnectionState.Connected) {
                             _connectionState.value = WebRtcConnectionState.Error("Peer connection dropped ($newState)")
                             onChannelClosed?.invoke()
@@ -477,54 +492,61 @@ class WebRtcManager(
     }
 
     private fun attachDataChannel(channel: DataChannel) {
-        dataChannel = channel
-        channel.registerObserver(object : DataChannel.Observer {
-            override fun onBufferedAmountChange(previousAmount: Long) {
-                try {
-                    if (dataChannel === channel) {
-                        _bufferedAmountFlow.value = channel.bufferedAmount()
-                    }
-                } catch (_: Exception) {
-                }
-            }
-
-            override fun onStateChange() {
-                val state = try {
-                    if (dataChannel === channel) channel.state() else return
-                } catch (_: Exception) {
-                    return
-                }
-                Log.d(TAG, "DataChannel state -> $state")
-                when (state) {
-                    DataChannel.State.OPEN -> {
-                        _bufferedAmountFlow.value = currentBufferedAmount()
-                        _connectionState.value = WebRtcConnectionState.Connected(
-                            role = currentRole,
-                            safetyFingerprint = cryptoManager.safetyFingerprint
-                        )
-                    }
-                    DataChannel.State.CLOSING,
-                    DataChannel.State.CLOSED -> {
-                        if (_connectionState.value is WebRtcConnectionState.Connected) {
-                            _connectionState.value = WebRtcConnectionState.Error("Peer disconnected")
-                            onChannelClosed?.invoke()
+        synchronized(dcLock) {
+            dataChannel = channel
+            channel.registerObserver(object : DataChannel.Observer {
+                override fun onBufferedAmountChange(previousAmount: Long) {
+                    val amount = synchronized(dcLock) {
+                        try {
+                            if (dataChannel === channel) channel.bufferedAmount() else return
+                        } catch (_: Exception) {
+                            return
                         }
                     }
-                    else -> Unit
+                    _bufferedAmountFlow.value = amount
                 }
-            }
 
-            override fun onMessage(buffer: DataChannel.Buffer) {
-                try {
-                    val byteBuffer = buffer.data
-                    val bytes = ByteArray(byteBuffer.remaining())
-                    byteBuffer.get(bytes)
-                    onBinaryFrameReceived?.invoke(bytes)
-                } catch (e: Exception) {
-                    Log.w(TAG, "Error reading DataChannel message", e)
+                override fun onStateChange() {
+                    val state = synchronized(dcLock) {
+                        try {
+                            if (dataChannel === channel) channel.state() else return
+                        } catch (_: Exception) {
+                            return
+                        }
+                    }
+                    Log.d(TAG, "DataChannel state -> $state")
+                    when (state) {
+                        DataChannel.State.OPEN -> {
+                            _bufferedAmountFlow.value = currentBufferedAmount()
+                            _connectionState.value = WebRtcConnectionState.Connected(
+                                role = currentRole,
+                                safetyFingerprint = cryptoManager.safetyFingerprint
+                            )
+                        }
+                        DataChannel.State.CLOSING,
+                        DataChannel.State.CLOSED -> {
+                            _bufferedAmountFlow.value = 0L
+                            if (_connectionState.value is WebRtcConnectionState.Connected) {
+                                _connectionState.value = WebRtcConnectionState.Error("Peer disconnected")
+                                onChannelClosed?.invoke()
+                            }
+                        }
+                        else -> Unit
+                    }
                 }
-            }
-        })
+
+                override fun onMessage(buffer: DataChannel.Buffer) {
+                    try {
+                        val byteBuffer = buffer.data
+                        val bytes = ByteArray(byteBuffer.remaining())
+                        byteBuffer.get(bytes)
+                        onBinaryFrameReceived?.invoke(bytes)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Error reading DataChannel message", e)
+                    }
+                }
+            })
+        }
     }
 
     private suspend fun createOfferSuspend(pc: PeerConnection): SessionDescription {

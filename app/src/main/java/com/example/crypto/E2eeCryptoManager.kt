@@ -318,7 +318,7 @@ class E2eeCryptoManager {
 
             FRAME_TYPE_FILE_CHUNK -> {
                 val fileIdLen = buffer.get().toInt() and 0xFF
-                require(fileIdLen in 1..127 && buffer.remaining() > fileIdLen + 4 + GCM_IV_LENGTH_BYTES + 16) {
+                require(fileIdLen in 1..127 && buffer.remaining() >= fileIdLen + 4 + GCM_IV_LENGTH_BYTES + 16) {
                     "Malformed encrypted chunk header"
                 }
                 val fileIdBytes = ByteArray(fileIdLen)

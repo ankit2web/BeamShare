@@ -16,8 +16,8 @@ android {
     applicationId = "com.axyanlabs.beamdrop.openp2p"
     minSdk = 24
     targetSdk = 36
-    versionCode = 3
-    versionName = "1.1.1"
+    versionCode = 4
+    versionName = "1.1.2"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -63,7 +63,18 @@ android {
     compose = true
     buildConfig = true
   }
-  testOptions { unitTests { isIncludeAndroidResources = true } }
+  testOptions {
+    unitTests {
+      isIncludeAndroidResources = true
+      all { test ->
+        val cachedRobolectricRepo = file("/home/appuser/.m2/repository")
+        if (cachedRobolectricRepo.exists()) {
+          test.systemProperty("robolectric.dependency.repo.url", cachedRobolectricRepo.toURI().toString())
+          test.systemProperty("robolectric.dependency.repo.id", "local")
+        }
+      }
+    }
+  }
   dependenciesInfo {
     includeInApk = false
     includeInBundle = true

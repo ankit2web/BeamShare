@@ -246,11 +246,19 @@ fun FileSharingScreen(
             val activeTransfers = remember(transfers) {
                 transfers.filter { it.status == TransferStatus.IN_PROGRESS }
             }
-            AnimatedVisibility(visible = activeTransfers.isNotEmpty()) {
-                ActiveTransferCompactStrip(
-                    activeTransfers = activeTransfers,
-                    onClick = { onSetTransfersSheetVisible(true) }
-                )
+            val currentActiveLead = activeTransfers.firstOrNull()
+            var lastActiveLead by remember { mutableStateOf<TransferItem?>(null) }
+            if (currentActiveLead != null) {
+                lastActiveLead = currentActiveLead
+            }
+            AnimatedVisibility(visible = currentActiveLead != null) {
+                val displayLead = currentActiveLead ?: lastActiveLead
+                if (displayLead != null) {
+                    ActiveTransferCompactStrip(
+                        lead = displayLead,
+                        onClick = { onSetTransfersSheetVisible(true) }
+                    )
+                }
             }
 
             // 3. Dedicated 5-Tab PrimaryScrollableTabRow
@@ -553,10 +561,9 @@ private fun ConnectionStatusBanner(
 
 @Composable
 private fun ActiveTransferCompactStrip(
-    activeTransfers: List<TransferItem>,
+    lead: TransferItem,
     onClick: () -> Unit
 ) {
-    val lead = activeTransfers.first()
     val isSending = lead.direction == TransferDirection.SENDING
     Surface(
         color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f),
@@ -735,13 +742,14 @@ private fun TransfersSheetContent(
                 )
             }
         } else {
+            val uniqueTransfers = remember(transfers) { transfers.distinctBy { it.fileId } }
             LazyColumn(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(340.dp)
             ) {
-                items(transfers, key = { it.fileId }) { item ->
+                items(uniqueTransfers, key = { it.fileId }) { item ->
                     TransferProgressCard(item = item)
                 }
             }

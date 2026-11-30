@@ -8,11 +8,14 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
 import com.example.crypto.E2eeCryptoManager
-import com.example.webrtc.WebRtcManager
+import com.example.webrtc.DataChannelTransport
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -21,7 +24,9 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -29,32 +34,47 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Bidirectional streaming file transfer manager over WebRTC RTCDataChannel with AES-256-GCM E2EE.
  *
- * - Streams outgoing files in 64 KB chunks without ever loading whole files into RAM.
- * - Suspends sending whenever DataChannel.bufferedAmount() > 1 MB until onBufferedAmountChange drops below 512 KB.
- * - Streams decrypted incoming chunks directly into Downloads/P2PShare/ using MediaStore.
+ * - Streams outgoing files in 32 KB chunks (strictly under the 64 KiB SCTP maxMessageSize boundary
+ *   even after E2EE framing + GCM tag) without ever loading whole files into RAM.
+ * - Suspends sending whenever DataChannel.bufferedAmount() > 1 MB until it drains below 512 KB,
+ *   with timeout-guarded re-checks so a mid-transfer channel drop can never deadlock the worker.
+ * - Processes incoming encrypted frames sequentially through a strict FIFO channel so chunks and
+ *   control frames (FILE_START / FILE_END) are always decrypted and written in exact arrival order
+ *   without unbounded coroutine/heap growth.
+ * - Streams decrypted incoming chunks through a buffered stream directly into Downloads/P2PShare/.
  */
 class FileTransferManager(
     private val context: Context,
-    private val webRtcManager: WebRtcManager,
-    private val cryptoManager: E2eeCryptoManager
+    private val webRtcManager: DataChannelTransport,
+    private val cryptoManager: E2eeCryptoManager,
+    private val customDownloadDir: File? = null
 ) {
 
     companion object {
         private const val TAG = "FileTransferManager"
-        private const val CHUNK_SIZE_BYTES = 64 * 1024 // 64 KB chunks
+        private const val CHUNK_SIZE_BYTES = 32 * 1024 // 32 KiB -> <= 32,820 B encrypted (< 64 KiB SCTP safe limit)
+        private const val DISK_BUFFER_BYTES = 128 * 1024
         private const val HIGH_WATER_MARK_BYTES = 1_048_576L // 1 MB backpressure limit
         private const val LOW_WATER_MARK_BYTES = 524_288L // 512 KB resume threshold
+        private const val BACKPRESSURE_POLL_MS = 250L
+        private const val MAX_SEND_RETRIES = 6
         private const val PROGRESS_UPDATE_INTERVAL_MS = 180L
         private const val DOWNLOAD_SUBFOLDER = "P2PShare"
     }
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        Log.e(TAG, "Uncaught exception in FileTransferManager worker", throwable)
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
     private val sendQueue = Channel<QueuedOutgoing>(capacity = Channel.UNLIMITED)
+    private val incomingQueue = Channel<IncomingPacket>(capacity = Channel.UNLIMITED)
     private val incomingMutex = Mutex()
+    private val sessionGeneration = AtomicLong(0L)
 
     private val _transfers = MutableStateFlow<List<TransferItem>>(emptyList())
     val transfers: StateFlow<List<TransferItem>> = _transfers.asStateFlow()
@@ -63,7 +83,13 @@ class FileTransferManager(
 
     private data class QueuedOutgoing(
         val fileId: String,
-        val item: ShareableItem
+        val item: ShareableItem,
+        val generation: Long
+    )
+
+    private data class IncomingPacket(
+        val rawBytes: ByteArray,
+        val generation: Long
     )
 
     private class ActiveIncomingFile(
@@ -82,20 +108,23 @@ class FileTransferManager(
 
     init {
         webRtcManager.onBinaryFrameReceived = { rawBytes ->
-            scope.launch {
-                handleIncomingEncryptedFrame(rawBytes)
-            }
+            // Non-blocking FIFO enqueue preserves exact WebRTC arrival order without stalling native thread
+            incomingQueue.trySend(IncomingPacket(rawBytes, sessionGeneration.get()))
         }
         webRtcManager.onChannelClosed = {
+            val closedGen = sessionGeneration.incrementAndGet()
+            drainQueues()
             scope.launch {
-                abortActiveTransfers("Connection closed")
+                abortActiveTransfers("Connection closed", closedGen)
             }
         }
         startSendWorker()
+        startReceiveWorker()
     }
 
     fun enqueueFilesToSend(items: List<ShareableItem>) {
         if (!webRtcManager.isDataChannelOpen() || !cryptoManager.isReady()) return
+        val gen = sessionGeneration.get()
         val newTransfers = mutableListOf<TransferItem>()
         for (item in items) {
             val fileId = UUID.randomUUID().toString().replace("-", "").take(16)
@@ -111,7 +140,7 @@ class FileTransferManager(
                     encrypted = true
                 )
             )
-            sendQueue.trySend(QueuedOutgoing(fileId, item))
+            sendQueue.trySend(QueuedOutgoing(fileId, item, gen))
         }
         _transfers.update { existing -> newTransfers + existing }
     }
@@ -123,16 +152,55 @@ class FileTransferManager(
     }
 
     fun reset() {
+        val resetGen = sessionGeneration.incrementAndGet()
+        drainQueues()
         scope.launch {
-            abortActiveTransfers("Session ended")
+            abortActiveTransfers("Session ended", resetGen)
             _transfers.value = emptyList()
+        }
+    }
+
+    private fun drainQueues() {
+        while (sendQueue.tryReceive().isSuccess) {
+            // discard stale outgoing jobs
+        }
+        while (incomingQueue.tryReceive().isSuccess) {
+            // discard stale incoming frames
         }
     }
 
     private fun startSendWorker() {
         scope.launch {
             for (job in sendQueue) {
-                streamOutgoingFile(job)
+                try {
+                    if (job.generation != sessionGeneration.get()) continue
+                    streamOutgoingFile(job)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    Log.e(TAG, "Unexpected error in send worker for ${job.fileId}", e)
+                    updateTransfer(job.fileId) {
+                        it.copy(
+                            status = TransferStatus.FAILED,
+                            errorMessage = e.message ?: "Send failed"
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun startReceiveWorker() {
+        scope.launch {
+            for (packet in incomingQueue) {
+                try {
+                    if (packet.generation != sessionGeneration.get()) continue
+                    handleIncomingEncryptedFrame(packet.rawBytes)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    Log.e(TAG, "Unexpected error in receive worker", e)
+                }
             }
         }
     }
@@ -141,7 +209,10 @@ class FileTransferManager(
         val item = job.item
         val safeName = sanitizeFileName(item.name)
 
-        if (!webRtcManager.isDataChannelOpen() || !cryptoManager.isReady()) {
+        if (job.generation != sessionGeneration.get() ||
+            !webRtcManager.isDataChannelOpen() ||
+            !cryptoManager.isReady()
+        ) {
             updateTransfer(job.fileId) {
                 it.copy(status = TransferStatus.FAILED, errorMessage = "Tunnel not open")
             }
@@ -170,26 +241,25 @@ class FileTransferManager(
                     put("fileSize", item.sizeBytes)
                 }.toString()
 
-                awaitBackpressureIfNeeded()
                 val encryptedStart = cryptoManager.encryptControlJson(startHeader)
-                if (!webRtcManager.sendBinaryFrame(encryptedStart)) {
+                if (!sendFrameWithBackpressureAndRetry(encryptedStart, job.generation)) {
                     throw IllegalStateException("Failed to transmit FILE_START")
                 }
 
-                // 2. Stream file in 64 KB chunks with AES-256-GCM encryption + backpressure
+                // 2. Stream file in 32 KiB chunks with AES-256-GCM encryption + backpressure
                 val readBuffer = ByteArray(CHUNK_SIZE_BYTES)
                 var totalSent = 0L
                 var chunkIndex = 0
-                var lastUiUpdate = 0L
+                var lastUiUpdate = startTimeMs
 
                 while (true) {
-                    val bytesRead = stream.read(readBuffer)
-                    if (bytesRead == -1) break
-
-                    awaitBackpressureIfNeeded()
-                    if (!webRtcManager.isDataChannelOpen()) {
+                    if (job.generation != sessionGeneration.get() || !webRtcManager.isDataChannelOpen()) {
                         throw IllegalStateException("DataChannel closed mid-transfer")
                     }
+
+                    val bytesRead = stream.read(readBuffer)
+                    if (bytesRead == -1) break
+                    if (bytesRead == 0) continue
 
                     val encryptedChunk = cryptoManager.encryptFileChunk(
                         fileId = job.fileId,
@@ -197,7 +267,7 @@ class FileTransferManager(
                         plainChunk = readBuffer,
                         length = bytesRead
                     )
-                    if (!webRtcManager.sendBinaryFrame(encryptedChunk)) {
+                    if (!sendFrameWithBackpressureAndRetry(encryptedChunk, job.generation)) {
                         throw IllegalStateException("DataChannel send rejected at chunk $chunkIndex")
                     }
 
@@ -205,7 +275,8 @@ class FileTransferManager(
                     chunkIndex++
 
                     val now = System.currentTimeMillis()
-                    if (now - lastUiUpdate >= PROGRESS_UPDATE_INTERVAL_MS || totalSent >= item.sizeBytes) {
+                    val reachedKnownTotal = item.sizeBytes > 0L && totalSent >= item.sizeBytes
+                    if (now - lastUiUpdate >= PROGRESS_UPDATE_INTERVAL_MS || reachedKnownTotal) {
                         lastUiUpdate = now
                         val elapsedSec = ((now - startTimeMs).coerceAtLeast(1L)) / 1000.0
                         val speed = (totalSent / elapsedSec).toLong()
@@ -220,14 +291,13 @@ class FileTransferManager(
                 }
 
                 // 3. Send encrypted FILE_END JSON footer
-                awaitBackpressureIfNeeded()
                 val endFooter = JSONObject().apply {
                     put("action", "FILE_END")
                     put("fileId", job.fileId)
                     put("totalChunks", chunkIndex)
                 }.toString()
                 val encryptedEnd = cryptoManager.encryptControlJson(endFooter)
-                if (!webRtcManager.sendBinaryFrame(encryptedEnd)) {
+                if (!sendFrameWithBackpressureAndRetry(encryptedEnd, job.generation)) {
                     throw IllegalStateException("Failed to transmit FILE_END")
                 }
 
@@ -241,6 +311,8 @@ class FileTransferManager(
                     )
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "Error sending ${item.name}", e)
             updateTransfer(job.fileId) {
@@ -253,13 +325,45 @@ class FileTransferManager(
     }
 
     /**
-     * Suspends the coroutine when WebRTC DataChannel bufferedAmount exceeds 1 MB until
-     * onBufferedAmountChange drops back below 512 KB (or channel closes).
+     * Waits for WebRTC buffer drain and retries transient `dc.send() == false` spikes while the
+     * DataChannel remains open, avoiding spurious mid-transfer aborts under heavy throughput.
      */
-    private suspend fun awaitBackpressureIfNeeded() {
-        if (webRtcManager.currentBufferedAmount() > HIGH_WATER_MARK_BYTES) {
-            webRtcManager.bufferedAmountFlow.first { amount ->
-                amount <= LOW_WATER_MARK_BYTES || !webRtcManager.isDataChannelOpen()
+    private suspend fun sendFrameWithBackpressureAndRetry(
+        frame: ByteArray,
+        expectedGeneration: Long
+    ): Boolean {
+        for (attempt in 0..MAX_SEND_RETRIES) {
+            awaitBackpressureIfNeeded(expectedGeneration)
+            if (expectedGeneration != sessionGeneration.get() || !webRtcManager.isDataChannelOpen()) {
+                return false
+            }
+            if (webRtcManager.sendBinaryFrame(frame)) {
+                return true
+            }
+            if (attempt < MAX_SEND_RETRIES) {
+                // Transient SCTP buffer pressure; pause briefly and let buffer drain before retry
+                delay((attempt + 1) * 40L)
+            }
+        }
+        return false
+    }
+
+    /**
+     * Suspends the coroutine when WebRTC DataChannel bufferedAmount exceeds 1 MB until it drains
+     * below 512 KB, the channel closes, or the session resets. Uses a bounded poll timeout so a
+     * missed onBufferedAmountChange callback on abrupt disconnect can never deadlock the worker.
+     */
+    private suspend fun awaitBackpressureIfNeeded(expectedGeneration: Long) {
+        while (expectedGeneration == sessionGeneration.get() &&
+            webRtcManager.isDataChannelOpen() &&
+            webRtcManager.currentBufferedAmount() > HIGH_WATER_MARK_BYTES
+        ) {
+            withTimeoutOrNull(BACKPRESSURE_POLL_MS) {
+                webRtcManager.bufferedAmountFlow.first { amount ->
+                    amount <= LOW_WATER_MARK_BYTES ||
+                        !webRtcManager.isDataChannelOpen() ||
+                        expectedGeneration != sessionGeneration.get()
+                }
             }
         }
     }
@@ -291,21 +395,53 @@ class FileTransferManager(
             when (val action = json.optString("action")) {
                 "FILE_START" -> {
                     val fileId = json.getString("fileId")
+                    if (fileId.isBlank()) return
+                    // Ignore duplicate FILE_START packets so we never leak sinks or duplicate Compose keys
+                    if (activeReceivers.containsKey(fileId) ||
+                        _transfers.value.any { it.fileId == fileId }
+                    ) {
+                        Log.w(TAG, "Ignoring duplicate FILE_START for fileId=$fileId")
+                        return
+                    }
+
                     val rawFileName = json.optString("fileName", "received_file")
                     val safeName = sanitizeFileName(rawFileName)
                     val mimeType = json.optString("mimeType", "application/octet-stream")
                         .ifBlank { "application/octet-stream" }
                     val fileSize = json.optLong("fileSize", 0L).coerceAtLeast(0L)
 
-                    val sink = createDownloadSink(safeName, mimeType)
+                    val sink = try {
+                        createDownloadSink(safeName, mimeType)
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Failed creating download sink for $safeName", e)
+                        val failedItem = TransferItem(
+                            fileId = fileId,
+                            fileName = safeName,
+                            mimeType = mimeType,
+                            totalBytes = fileSize,
+                            transferredBytes = 0L,
+                            direction = TransferDirection.RECEIVING,
+                            status = TransferStatus.FAILED,
+                            errorMessage = e.message ?: "Unable to create download file",
+                            encrypted = true
+                        )
+                        _transfers.update { existing ->
+                            if (existing.any { it.fileId == fileId }) existing else listOf(failedItem) + existing
+                        }
+                        return
+                    }
+
+                    val now = System.currentTimeMillis()
                     val receiver = ActiveIncomingFile(
                         fileId = fileId,
                         fileName = safeName,
                         mimeType = mimeType,
                         totalBytes = fileSize,
-                        outputStream = sink.outputStream,
+                        outputStream = BufferedOutputStream(sink.outputStream, DISK_BUFFER_BYTES),
                         mediaStoreUri = sink.mediaStoreUri,
-                        legacyFile = sink.legacyFile
+                        legacyFile = sink.legacyFile,
+                        startedAtMs = now,
+                        lastUiUpdateMs = now
                     )
                     activeReceivers[fileId] = receiver
 
@@ -321,13 +457,21 @@ class FileTransferManager(
                         savedPathLabel = "Downloads/$DOWNLOAD_SUBFOLDER/$safeName",
                         encrypted = true
                     )
-                    _transfers.update { listOf(item) + it }
+                    _transfers.update { existing ->
+                        if (existing.any { it.fileId == fileId }) existing else listOf(item) + existing
+                    }
                 }
 
                 "FILE_END" -> {
                     val fileId = json.getString("fileId")
+                    val expectedTotalChunks = json.optInt("totalChunks", -1)
                     val receiver = activeReceivers.remove(fileId) ?: return
                     try {
+                        if (expectedTotalChunks >= 0 && receiver.expectedChunkIndex != expectedTotalChunks) {
+                            throw IllegalStateException(
+                                "Incomplete file: received ${receiver.expectedChunkIndex}/$expectedTotalChunks chunks"
+                            )
+                        }
                         receiver.outputStream.flush()
                         receiver.outputStream.close()
                         finalizeDownloadSink(receiver.mediaStoreUri)
@@ -345,7 +489,10 @@ class FileTransferManager(
                         Log.e(TAG, "Error finalizing received file $fileId", e)
                         cleanupFailedSink(receiver)
                         updateTransfer(fileId) {
-                            it.copy(status = TransferStatus.FAILED, errorMessage = "Failed saving file")
+                            it.copy(
+                                status = TransferStatus.FAILED,
+                                errorMessage = e.message ?: "Failed saving file"
+                            )
                         }
                     }
                 }
@@ -368,7 +515,8 @@ class FileTransferManager(
             receiver.expectedChunkIndex++
 
             val now = System.currentTimeMillis()
-            if (now - receiver.lastUiUpdateMs >= PROGRESS_UPDATE_INTERVAL_MS || receiver.receivedBytes >= receiver.totalBytes) {
+            val reachedKnownTotal = receiver.totalBytes > 0L && receiver.receivedBytes >= receiver.totalBytes
+            if (now - receiver.lastUiUpdateMs >= PROGRESS_UPDATE_INTERVAL_MS || reachedKnownTotal) {
                 receiver.lastUiUpdateMs = now
                 val elapsedSec = ((now - receiver.startedAtMs).coerceAtLeast(1L)) / 1000.0
                 val speed = (receiver.receivedBytes / elapsedSec).toLong()
@@ -390,8 +538,9 @@ class FileTransferManager(
         }
     }
 
-    private suspend fun abortActiveTransfers(reason: String) {
+    private suspend fun abortActiveTransfers(reason: String, targetGeneration: Long) {
         incomingMutex.withLock {
+            if (targetGeneration != sessionGeneration.get()) return
             activeReceivers.values.forEach { receiver ->
                 cleanupFailedSink(receiver)
             }
@@ -430,18 +579,54 @@ class FileTransferManager(
     )
 
     private fun createDownloadSink(safeName: String, mimeType: String): DownloadSink {
+        if (customDownloadDir != null) {
+            if (!customDownloadDir.exists()) customDownloadDir.mkdirs()
+            val outFile = uniqueLegacyFile(customDownloadDir, safeName)
+            val canonicalTarget = customDownloadDir.canonicalPath
+            val canonicalFile = outFile.canonicalPath
+            require(canonicalFile.startsWith(canonicalTarget + File.separator)) {
+                "Path traversal detected"
+            }
+            return DownloadSink(outputStream = FileOutputStream(outFile), mediaStoreUri = null, legacyFile = outFile)
+        }
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = context.contentResolver
             val contentValues = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, safeName)
-                put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                if (mimeType.isNotBlank() && !mimeType.contains("*")) {
+                    put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                }
                 put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/$DOWNLOAD_SUBFOLDER")
                 put(MediaStore.Downloads.IS_PENDING, 1)
             }
-            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, contentValues)
-                ?: throw IllegalStateException("MediaStore refused to create download entry")
-            val os = resolver.openOutputStream(uri)
-                ?: throw IllegalStateException("Failed to open MediaStore OutputStream")
+            val uri = try {
+                resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, contentValues)
+            } catch (e: IllegalArgumentException) {
+                // Some Android OEMs reject mismatched MIME_TYPE vs DISPLAY_NAME; retry without MIME_TYPE
+                Log.w(TAG, "MediaStore rejected MIME_TYPE=$mimeType for $safeName; retrying without MIME", e)
+                val fallbackValues = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/$DOWNLOAD_SUBFOLDER")
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, fallbackValues)
+            } ?: throw IllegalStateException("MediaStore refused to create download entry")
+
+            val os = try {
+                resolver.openOutputStream(uri)
+            } catch (e: Exception) {
+                try {
+                    resolver.delete(uri, null, null)
+                } catch (_: Exception) {
+                }
+                throw e
+            } ?: run {
+                try {
+                    resolver.delete(uri, null, null)
+                } catch (_: Exception) {
+                }
+                throw IllegalStateException("Failed to open MediaStore OutputStream")
+            }
             DownloadSink(outputStream = os, mediaStoreUri = uri, legacyFile = null)
         } else {
             @Suppress("DEPRECATION")
@@ -450,7 +635,6 @@ class FileTransferManager(
                 if (!exists()) mkdirs()
             }
             val outFile = uniqueLegacyFile(targetDir, safeName)
-            // Verify strict confinement inside targetDir
             val canonicalTarget = targetDir.canonicalPath
             val canonicalFile = outFile.canonicalPath
             require(canonicalFile.startsWith(canonicalTarget + File.separator)) {
