@@ -7,6 +7,8 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
+import com.example.chat.ChatMsgPayload
+import com.example.chat.ChatStatePayload
 import com.example.crypto.E2eeCryptoManager
 import com.example.webrtc.DataChannelTransport
 import kotlinx.coroutines.CancellationException
@@ -73,11 +75,18 @@ class FileTransferManager(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
     private val sendQueue = Channel<QueuedOutgoing>(capacity = Channel.UNLIMITED)
     private val incomingQueue = Channel<IncomingPacket>(capacity = Channel.UNLIMITED)
+    private val chatIncomingQueue = Channel<IncomingPacket>(capacity = Channel.UNLIMITED)
     private val incomingMutex = Mutex()
     private val sessionGeneration = AtomicLong(0L)
 
     private val _transfers = MutableStateFlow<List<TransferItem>>(emptyList())
     val transfers: StateFlow<List<TransferItem>> = _transfers.asStateFlow()
+
+    @Volatile
+    var onChatMessageReceived: ((ChatMsgPayload) -> Unit)? = null
+
+    @Volatile
+    var onChatStateReceived: ((ChatStatePayload) -> Unit)? = null
 
     private val activeReceivers = ConcurrentHashMap<String, ActiveIncomingFile>()
 
@@ -108,8 +117,17 @@ class FileTransferManager(
 
     init {
         webRtcManager.onBinaryFrameReceived = { rawBytes ->
-            // Non-blocking FIFO enqueue preserves exact WebRTC arrival order without stalling native thread
-            incomingQueue.trySend(IncomingPacket(rawBytes, sessionGeneration.get()))
+            val packet = IncomingPacket(rawBytes, sessionGeneration.get())
+            val frameType = rawBytes.firstOrNull()
+            if (frameType == E2eeCryptoManager.FRAME_TYPE_CHAT_MSG ||
+                frameType == E2eeCryptoManager.FRAME_TYPE_CHAT_STATE
+            ) {
+                // High-priority chat lane: never waits behind queued 32 KB file chunks writing to disk
+                chatIncomingQueue.trySend(packet)
+            } else {
+                // Non-blocking FIFO enqueue preserves exact WebRTC arrival order without stalling native thread
+                incomingQueue.trySend(packet)
+            }
         }
         webRtcManager.onChannelClosed = {
             val closedGen = sessionGeneration.incrementAndGet()
@@ -120,10 +138,41 @@ class FileTransferManager(
         }
         startSendWorker()
         startReceiveWorker()
+        startChatReceiveWorker()
     }
 
-    fun enqueueFilesToSend(items: List<ShareableItem>) {
-        if (!webRtcManager.isDataChannelOpen() || !cryptoManager.isReady()) return
+    /**
+     * Immediately encrypts and sends a `0x04` CHAT_MSG frame over the WebRTC DataChannel without
+     * waiting behind queued outgoing file transfers.
+     */
+    fun sendPriorityChatMessage(payload: ChatMsgPayload): Boolean {
+        if (!webRtcManager.isDataChannelOpen() || !cryptoManager.isReady()) return false
+        return try {
+            val encrypted = cryptoManager.encryptChatMessageJson(payload.toJson())
+            webRtcManager.sendBinaryFrame(encrypted)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed sending priority chat message", e)
+            false
+        }
+    }
+
+    /**
+     * Immediately encrypts and sends a `0x05` CHAT_STATE frame (typing indicator / read receipt)
+     * without waiting behind queued file transfers.
+     */
+    fun sendPriorityChatState(payload: ChatStatePayload): Boolean {
+        if (!webRtcManager.isDataChannelOpen() || !cryptoManager.isReady()) return false
+        return try {
+            val encrypted = cryptoManager.encryptChatStateJson(payload.toJson())
+            webRtcManager.sendBinaryFrame(encrypted)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed sending priority chat state", e)
+            false
+        }
+    }
+
+    fun enqueueFilesToSend(items: List<ShareableItem>): List<TransferItem> {
+        if (!webRtcManager.isDataChannelOpen() || !cryptoManager.isReady()) return emptyList()
         val gen = sessionGeneration.get()
         val newTransfers = mutableListOf<TransferItem>()
         for (item in items) {
@@ -143,6 +192,7 @@ class FileTransferManager(
             sendQueue.trySend(QueuedOutgoing(fileId, item, gen))
         }
         _transfers.update { existing -> newTransfers + existing }
+        return newTransfers
     }
 
     fun clearCompletedTransfers() {
@@ -166,6 +216,9 @@ class FileTransferManager(
         }
         while (incomingQueue.tryReceive().isSuccess) {
             // discard stale incoming frames
+        }
+        while (chatIncomingQueue.tryReceive().isSuccess) {
+            // discard stale incoming chat packets
         }
     }
 
@@ -202,6 +255,50 @@ class FileTransferManager(
                     Log.e(TAG, "Unexpected error in receive worker", e)
                 }
             }
+        }
+    }
+
+    private fun startChatReceiveWorker() {
+        scope.launch {
+            for (packet in chatIncomingQueue) {
+                try {
+                    if (packet.generation != sessionGeneration.get()) continue
+                    handleIncomingChatFrame(packet.rawBytes)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    Log.e(TAG, "Unexpected error in chat receive worker", e)
+                }
+            }
+        }
+    }
+
+    private fun handleIncomingChatFrame(rawBytes: ByteArray) {
+        if (!cryptoManager.isReady()) return
+        val decrypted = try {
+            cryptoManager.decryptFrame(rawBytes)
+        } catch (e: Exception) {
+            Log.e(TAG, "AES-GCM chat frame decryption failed! Dropping frame.", e)
+            return
+        }
+        when (decrypted) {
+            is E2eeCryptoManager.DecryptedFrame.ChatMessageFrame -> {
+                try {
+                    val payload = ChatMsgPayload.fromJson(decrypted.json)
+                    onChatMessageReceived?.invoke(payload)
+                } catch (e: Exception) {
+                    Log.e(TAG, "Malformed 0x04 CHAT_MSG JSON", e)
+                }
+            }
+            is E2eeCryptoManager.DecryptedFrame.ChatStateFrame -> {
+                try {
+                    val payload = ChatStatePayload.fromJson(decrypted.json)
+                    onChatStateReceived?.invoke(payload)
+                } catch (e: Exception) {
+                    Log.e(TAG, "Malformed 0x05 CHAT_STATE JSON", e)
+                }
+            }
+            else -> Unit
         }
     }
 
@@ -385,6 +482,14 @@ class FileTransferManager(
                     chunkIndex = decrypted.chunkIndex,
                     data = decrypted.data
                 )
+                is E2eeCryptoManager.DecryptedFrame.ChatMessageFrame -> {
+                    runCatching { ChatMsgPayload.fromJson(decrypted.json) }
+                        .onSuccess { onChatMessageReceived?.invoke(it) }
+                }
+                is E2eeCryptoManager.DecryptedFrame.ChatStateFrame -> {
+                    runCatching { ChatStatePayload.fromJson(decrypted.json) }
+                        .onSuccess { onChatStateReceived?.invoke(it) }
+                }
             }
         }
     }

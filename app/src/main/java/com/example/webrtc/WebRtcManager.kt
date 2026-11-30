@@ -3,11 +3,15 @@ package com.example.webrtc
 import android.content.Context
 import android.util.Log
 import com.example.crypto.E2eeCryptoManager
+import com.example.signaling.IceCandidatePayload
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.webrtc.DataChannel
@@ -50,9 +54,57 @@ sealed class WebRtcConnectionState {
 }
 
 /**
- * Zero-backend WebRTC manager using Google's free public STUN servers and a reliable ordered
- * RTCDataChannel. Waits until IceGatheringState.COMPLETE before compressing the full SDP +
- * ephemeral ECDH public key into QR-friendly payloads.
+ * Thread-safe queue for remote Trickle ICE candidates that may arrive over signaling before
+ * `setRemoteDescription()` completes. Extracted as an internal helper for deterministic unit testing.
+ */
+internal class RemoteIceCandidateQueue {
+    private val lock = Any()
+    private val pending = ArrayList<IceCandidatePayload>()
+    private var remoteDescriptionReady = false
+
+    fun enqueueOrDispatch(
+        candidate: IceCandidatePayload,
+        dispatch: (IceCandidatePayload) -> Unit
+    ): Boolean {
+        synchronized(lock) {
+            return if (remoteDescriptionReady) {
+                dispatch(candidate)
+                true
+            } else {
+                pending.add(candidate)
+                false
+            }
+        }
+    }
+
+    fun markRemoteDescriptionReadyAndFlush(dispatch: (IceCandidatePayload) -> Unit): Int {
+        val toFlush: List<IceCandidatePayload>
+        synchronized(lock) {
+            remoteDescriptionReady = true
+            if (pending.isEmpty()) return 0
+            toFlush = pending.toList()
+            pending.clear()
+        }
+        toFlush.forEach(dispatch)
+        return toFlush.size
+    }
+
+    fun pendingCount(): Int = synchronized(lock) { pending.size }
+
+    fun reset() {
+        synchronized(lock) {
+            remoteDescriptionReady = false
+            pending.clear()
+        }
+    }
+}
+
+/**
+ * Zero-backend WebRTC manager supporting both:
+ * 1. Sub-second Trickle ICE over encrypted ntfy.sh signaling (4-digit PIN mode) with startup
+ *    PeerConnectionFactory pre-warming, `iceCandidatePoolSize = 2`, and early Joiner pre-warming.
+ * 2. Offline 2-way QR handshake mode (waits for IceGatheringState.COMPLETE so all candidates are
+ *    embedded in a single compact BD2 QR code).
  */
 class WebRtcManager(
     private val context: Context,
@@ -63,14 +115,21 @@ class WebRtcManager(
         private const val TAG = "WebRtcManager"
         private const val DATA_CHANNEL_LABEL = "beamdrop-e2ee-files"
         private const val ICE_GATHERING_TIMEOUT_MS = 10_000L
+        internal const val ICE_CANDIDATE_POOL_SIZE = 2
 
-        private val STUN_SERVERS = listOf(
-            "stun:stun.l.google.com:19302",
-            "stun:stun1.l.google.com:19302"
+        internal val STUN_SERVERS = listOf(
+            "stun:stun.cloudflare.com:3478",
+            "stun:stun.l.google.com:19302"
         )
 
         private val factoryInitialized = AtomicBoolean(false)
+        private val factoryLock = Any()
+
+        @Volatile
+        private var sharedPeerConnectionFactory: PeerConnectionFactory? = null
     }
+
+    private val prewarmScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     private val _connectionState = MutableStateFlow<WebRtcConnectionState>(WebRtcConnectionState.Idle)
     val connectionState: StateFlow<WebRtcConnectionState> = _connectionState.asStateFlow()
@@ -78,10 +137,15 @@ class WebRtcManager(
     private val _bufferedAmountFlow = MutableStateFlow(0L)
     override val bufferedAmountFlow: StateFlow<Long> = _bufferedAmountFlow.asStateFlow()
 
-    private var peerConnectionFactory: PeerConnectionFactory? = null
+    private val pcLock = Any()
+    private val dcLock = Any()
+    private val remoteIceQueue = RemoteIceCandidateQueue()
+
+    @Volatile
     private var peerConnection: PeerConnection? = null
 
-    private val dcLock = Any()
+    @Volatile
+    private var prewarmedJoinPeerConnection: PeerConnection? = null
 
     @Volatile
     private var dataChannel: DataChannel? = null
@@ -92,31 +156,91 @@ class WebRtcManager(
     @Volatile
     private var gatheredCandidateCount: Int = 0
 
+    @Volatile
+    private var trickleIceActive: Boolean = false
+
+    @Volatile
+    private var localIceCandidateCallback: ((IceCandidatePayload) -> Unit)? = null
+
     private var iceGatheringCompleteDeferred: CompletableDeferred<Unit>? = null
 
     override var onBinaryFrameReceived: ((ByteArray) -> Unit)? = null
     override var onChannelClosed: (() -> Unit)? = null
 
-    private fun ensureFactory(): PeerConnectionFactory {
-        if (factoryInitialized.compareAndSet(false, true)) {
-            val initOptions = PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
-                .setEnableInternalTracer(false)
-                .createInitializationOptions()
-            PeerConnectionFactory.initialize(initOptions)
+    /**
+     * Pre-initializes the native WebRTC [PeerConnectionFactory] once on a background thread at app
+     * startup so the first pairing attempt pays zero factory/JNI initialization overhead.
+     */
+    fun prewarmFactoryAsync() {
+        if (sharedPeerConnectionFactory != null) return
+        prewarmScope.launch {
+            try {
+                ensureFactory()
+                Log.d(TAG, "WebRTC PeerConnectionFactory pre-warmed at startup")
+            } catch (t: Throwable) {
+                // Safe no-op in JVM/Robolectric test environments without native WebRTC .so
+                Log.w(TAG, "PeerConnectionFactory pre-warm skipped: ${t.message}")
+            }
         }
-        return peerConnectionFactory ?: PeerConnectionFactory.builder()
-            .createPeerConnectionFactory()
-            .also { peerConnectionFactory = it }
     }
 
     /**
-     * Device A (Host): Creates PeerConnection, opens bidirectional RTCDataChannel, gathers ICE
-     * candidates until IceGatheringState.COMPLETE, and compresses Offer + ECDH public key + salt.
+     * Pre-creates a Joiner [PeerConnection] with `iceCandidatePoolSize = 2` as soon as the user
+     * types the 3rd digit of the 4-digit PIN, so STUN sockets & candidate slots are already warm
+     * before the 4th digit triggers pairing.
+     */
+    fun prewarmJoinPeerConnectionAsync() {
+        prewarmScope.launch {
+            try {
+                synchronized(pcLock) {
+                    if (prewarmedJoinPeerConnection != null || peerConnection != null) return@launch
+                }
+                val pc = createPeerConnection()
+                synchronized(pcLock) {
+                    if (prewarmedJoinPeerConnection == null && peerConnection == null) {
+                        prewarmedJoinPeerConnection = pc
+                        Log.d(TAG, "Pre-warmed Joiner PeerConnection (poolSize=$ICE_CANDIDATE_POOL_SIZE)")
+                    } else {
+                        try {
+                            pc.close()
+                            pc.dispose()
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Joiner PeerConnection pre-warm skipped: ${t.message}")
+            }
+        }
+    }
+
+    private fun ensureFactory(): PeerConnectionFactory {
+        sharedPeerConnectionFactory?.let { return it }
+        synchronized(factoryLock) {
+            sharedPeerConnectionFactory?.let { return it }
+            if (factoryInitialized.compareAndSet(false, true)) {
+                val initOptions = PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
+                    .setEnableInternalTracer(false)
+                    .createInitializationOptions()
+                PeerConnectionFactory.initialize(initOptions)
+            }
+            return PeerConnectionFactory.builder()
+                .createPeerConnectionFactory()
+                .also { sharedPeerConnectionFactory = it }
+        }
+    }
+
+    // --- Offline 2-Way QR Mode (Full ICE Gathering) ---
+
+    /**
+     * Device A (Host, Offline QR): Creates PeerConnection, opens bidirectional RTCDataChannel,
+     * waits until IceGatheringState.COMPLETE, and compresses Offer + ECDH public key + salt.
      */
     suspend fun createSessionOffer(): Result<String> = withContext(Dispatchers.Default) {
         runCatching {
             resetInternal()
             currentRole = PeerRole.HOST
+            trickleIceActive = false
             _connectionState.value = WebRtcConnectionState.GatheringOffer
 
             val (localPubKey, localSalt) = cryptoManager.initializeSession(generateSalt = true)
@@ -124,7 +248,7 @@ class WebRtcManager(
             gatheredCandidateCount = 0
 
             val pc = createPeerConnection()
-            peerConnection = pc
+            synchronized(pcLock) { peerConnection = pc }
 
             val dcInit = DataChannel.Init().apply {
                 ordered = true
@@ -137,7 +261,7 @@ class WebRtcManager(
             val offer = createOfferSuspend(pc)
             setLocalDescriptionSuspend(pc, offer)
 
-            // Wait for ICE gathering to finish (with safety timeout so offline LAN still works)
+            // Offline QR requires all ICE candidates embedded in the single Offer QR code
             withTimeoutOrNull(ICE_GATHERING_TIMEOUT_MS) {
                 iceGatheringCompleteDeferred?.await()
             }
@@ -165,9 +289,8 @@ class WebRtcManager(
     }
 
     /**
-     * Device B (Joiner): Parses QR #1 Offer, derives the shared AES-256-GCM key immediately via
-     * ECDH + HKDF, sets remote Offer, creates Answer, waits for IceGatheringState.COMPLETE,
-     * and returns compressed QR #2 Answer.
+     * Device B (Joiner, Offline QR): Parses QR #1 Offer, derives AES-256-GCM key, sets remote Offer,
+     * creates Answer, waits for IceGatheringState.COMPLETE, and returns compressed QR #2 Answer.
      */
     suspend fun joinSessionWithOffer(compressedOffer: String): Result<String> = withContext(Dispatchers.Default) {
         runCatching {
@@ -176,6 +299,7 @@ class WebRtcManager(
 
             resetInternal()
             currentRole = PeerRole.JOINER
+            trickleIceActive = false
             _connectionState.value = WebRtcConnectionState.GatheringAnswer
 
             val (localPubKey, _) = cryptoManager.initializeSession(generateSalt = false)
@@ -188,7 +312,7 @@ class WebRtcManager(
             gatheredCandidateCount = 0
 
             val pc = createPeerConnection()
-            peerConnection = pc
+            synchronized(pcLock) { peerConnection = pc }
 
             val remoteSdp = SessionDescription(SessionDescription.Type.OFFER, offerPayload.sdp)
             setRemoteDescriptionSuspend(pc, remoteSdp)
@@ -224,15 +348,16 @@ class WebRtcManager(
     }
 
     /**
-     * Device A (Host): Applies Device B's QR #2 Answer, completes ECDH key agreement, and opens
-     * the bidirectional encrypted tunnel.
+     * Device A (Host, Offline QR): Applies Device B's QR #2 Answer, completes ECDH key agreement,
+     * and opens the bidirectional encrypted tunnel.
      */
     suspend fun applyPeerAnswer(compressedAnswer: String): Result<Unit> = withContext(Dispatchers.Default) {
         runCatching {
             val answerPayload = SdpCompressor.decompress(compressedAnswer)
             require(answerPayload.type == "answer") { "Expected an Answer QR code (#2), got ${answerPayload.type}" }
 
-            val pc = peerConnection ?: throw IllegalStateException("No active Host session. Create a session first.")
+            val pc = synchronized(pcLock) { peerConnection }
+                ?: throw IllegalStateException("No active Host session. Create a session first.")
 
             cryptoManager.deriveSharedKey(
                 remotePublicKeyBase64 = answerPayload.publicKey,
@@ -244,7 +369,7 @@ class WebRtcManager(
             val remoteAnswer = SessionDescription(SessionDescription.Type.ANSWER, answerPayload.sdp)
             setRemoteDescriptionSuspend(pc, remoteAnswer)
 
-            if (dataChannel?.state() == DataChannel.State.OPEN) {
+            if (isDataChannelOpen()) {
                 _connectionState.value = WebRtcConnectionState.Connected(
                     role = currentRole,
                     safetyFingerprint = cryptoManager.safetyFingerprint
@@ -256,21 +381,26 @@ class WebRtcManager(
         }
     }
 
-    /**
-     * Automated PIN Signaling (Host): Creates PeerConnection & DataChannel without clearing the
-     * already-derived ECDH key, gathers ICE candidates, and returns the raw Offer SDP to encrypt.
-     */
-    suspend fun createRawOfferForSignaling(): Result<String> = withContext(Dispatchers.Default) {
-        runCatching {
-            resetInternal(clearCrypto = false)
-            currentRole = PeerRole.HOST
-            _connectionState.value = WebRtcConnectionState.Connecting(cryptoManager.safetyFingerprint)
+    // --- Fast Sub-Second Trickle ICE PIN Signaling Mode ---
 
-            iceGatheringCompleteDeferred = CompletableDeferred()
+    /**
+     * Trickle ICE Host: Creates PeerConnection & DataChannel without waiting for
+     * `IceGatheringState.COMPLETE`. Returns the Offer SDP immediately after `setLocalDescription()`
+     * while streaming each discovered local ICE candidate via [onIceCandidate].
+     */
+    suspend fun createRawOfferForSignaling(
+        onIceCandidate: (IceCandidatePayload) -> Unit
+    ): Result<String> = withContext(Dispatchers.Default) {
+        runCatching {
+            resetInternal(clearCrypto = false, preservePrewarmedJoinPc = false)
+            currentRole = PeerRole.HOST
+            trickleIceActive = true
+            localIceCandidateCallback = onIceCandidate
+            _connectionState.value = WebRtcConnectionState.Connecting(cryptoManager.safetyFingerprint)
             gatheredCandidateCount = 0
 
             val pc = createPeerConnection()
-            peerConnection = pc
+            synchronized(pcLock) { peerConnection = pc }
 
             val dcInit = DataChannel.Init().apply {
                 ordered = true
@@ -283,12 +413,8 @@ class WebRtcManager(
             val offer = createOfferSuspend(pc)
             setLocalDescriptionSuspend(pc, offer)
 
-            withTimeoutOrNull(ICE_GATHERING_TIMEOUT_MS) {
-                iceGatheringCompleteDeferred?.await()
-            }
-
-            pc.localDescription?.description
-                ?: throw IllegalStateException("Local Offer SDP is null after ICE gathering")
+            // Return immediately for Trickle ICE — do NOT block waiting for IceGatheringState.COMPLETE
+            pc.localDescription?.description ?: offer.description
         }.onFailure { err ->
             Log.e(TAG, "createRawOfferForSignaling failed", err)
             _connectionState.value = WebRtcConnectionState.Error(err.message ?: "Failed to create WebRTC Offer")
@@ -296,33 +422,39 @@ class WebRtcManager(
     }
 
     /**
-     * Automated PIN Signaling (Joiner): Sets decrypted remote Offer SDP, gathers ICE candidates,
-     * and returns the raw Answer SDP to encrypt and publish back to ntfy.
+     * Trickle ICE Joiner: Adopts the pre-warmed Joiner PeerConnection (if prepared at 3rd PIN digit),
+     * sets remote Offer SDP, flushes any early remote ICE candidates, sets local Answer SDP, and
+     * immediately returns the Answer SDP without waiting for `IceGatheringState.COMPLETE`.
      */
-    suspend fun createRawAnswerForSignaling(remoteOfferSdp: String): Result<String> = withContext(Dispatchers.Default) {
+    suspend fun createRawAnswerForSignaling(
+        remoteOfferSdp: String,
+        onIceCandidate: (IceCandidatePayload) -> Unit
+    ): Result<String> = withContext(Dispatchers.Default) {
         runCatching {
-            resetInternal(clearCrypto = false)
+            resetInternal(clearCrypto = false, preservePrewarmedJoinPc = true)
             currentRole = PeerRole.JOINER
+            trickleIceActive = true
+            localIceCandidateCallback = onIceCandidate
             _connectionState.value = WebRtcConnectionState.Connecting(cryptoManager.safetyFingerprint)
-
-            iceGatheringCompleteDeferred = CompletableDeferred()
             gatheredCandidateCount = 0
 
-            val pc = createPeerConnection()
-            peerConnection = pc
+            val pc = synchronized(pcLock) {
+                val adopted = prewarmedJoinPeerConnection
+                prewarmedJoinPeerConnection = null
+                val chosen = adopted ?: createPeerConnection()
+                peerConnection = chosen
+                chosen
+            }
 
             val remoteSdp = SessionDescription(SessionDescription.Type.OFFER, remoteOfferSdp)
             setRemoteDescriptionSuspend(pc, remoteSdp)
+            flushPendingRemoteIceCandidates(pc)
 
             val answer = createAnswerSuspend(pc)
             setLocalDescriptionSuspend(pc, answer)
 
-            withTimeoutOrNull(ICE_GATHERING_TIMEOUT_MS) {
-                iceGatheringCompleteDeferred?.await()
-            }
-
-            pc.localDescription?.description
-                ?: throw IllegalStateException("Local Answer SDP is null after ICE gathering")
+            // Return immediately for Trickle ICE — do NOT block waiting for IceGatheringState.COMPLETE
+            pc.localDescription?.description ?: answer.description
         }.onFailure { err ->
             Log.e(TAG, "createRawAnswerForSignaling failed", err)
             _connectionState.value = WebRtcConnectionState.Error(err.message ?: "Failed to create WebRTC Answer")
@@ -330,13 +462,16 @@ class WebRtcManager(
     }
 
     /**
-     * Automated PIN Signaling (Host): Applies decrypted Answer SDP from Joiner so ICE connects.
+     * Trickle ICE Host: Applies decrypted Answer SDP from Joiner and immediately flushes any
+     * remote ICE candidates that arrived prior to the Answer.
      */
     suspend fun applyRawAnswerForSignaling(remoteAnswerSdp: String): Result<Unit> = withContext(Dispatchers.Default) {
         runCatching {
-            val pc = peerConnection ?: throw IllegalStateException("No active Host PeerConnection")
+            val pc = synchronized(pcLock) { peerConnection }
+                ?: throw IllegalStateException("No active Host PeerConnection")
             val remoteAnswer = SessionDescription(SessionDescription.Type.ANSWER, remoteAnswerSdp)
             setRemoteDescriptionSuspend(pc, remoteAnswer)
+            flushPendingRemoteIceCandidates(pc)
 
             if (isDataChannelOpen()) {
                 _connectionState.value = WebRtcConnectionState.Connected(
@@ -349,6 +484,42 @@ class WebRtcManager(
             _connectionState.value = WebRtcConnectionState.Error(err.message ?: "Failed to apply WebRTC Answer")
         }
     }
+
+    /**
+     * Adds an incoming Trickle ICE candidate from the remote peer, automatically queuing it if
+     * `setRemoteDescription()` has not completed yet.
+     */
+    fun addRemoteIceCandidate(candidate: IceCandidatePayload) {
+        remoteIceQueue.enqueueOrDispatch(candidate) { item ->
+            applyIceCandidateToPeerConnection(item)
+        }
+    }
+
+    private fun flushPendingRemoteIceCandidates(pc: PeerConnection) {
+        val flushed = remoteIceQueue.markRemoteDescriptionReadyAndFlush { item ->
+            try {
+                pc.addIceCandidate(IceCandidate(item.sdpMid, item.sdpMLineIndex, item.sdp))
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed adding queued remote ICE candidate", e)
+            }
+        }
+        if (flushed > 0) {
+            Log.d(TAG, "Flushed $flushed queued remote Trickle ICE candidates")
+        }
+    }
+
+    private fun applyIceCandidateToPeerConnection(item: IceCandidatePayload) {
+        synchronized(pcLock) {
+            val pc = peerConnection ?: return
+            try {
+                pc.addIceCandidate(IceCandidate(item.sdpMid, item.sdpMLineIndex, item.sdp))
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed adding remote ICE candidate", e)
+            }
+        }
+    }
+
+    // --- DataChannelTransport Implementation ---
 
     override fun sendBinaryFrame(bytes: ByteArray): Boolean {
         synchronized(dcLock) {
@@ -382,14 +553,21 @@ class WebRtcManager(
         }
     }
 
-    fun disconnect() {
-        resetInternal()
+    fun disconnect(preservePrewarmedJoinPc: Boolean = false) {
+        resetInternal(clearCrypto = true, preservePrewarmedJoinPc = preservePrewarmedJoinPc)
         _connectionState.value = WebRtcConnectionState.Idle
     }
 
-    private fun resetInternal(clearCrypto: Boolean = true) {
+    private fun resetInternal(
+        clearCrypto: Boolean = true,
+        preservePrewarmedJoinPc: Boolean = false
+    ) {
         iceGatheringCompleteDeferred?.cancel()
         iceGatheringCompleteDeferred = null
+        trickleIceActive = false
+        localIceCandidateCallback = null
+        remoteIceQueue.reset()
+
         synchronized(dcLock) {
             val oldDc = dataChannel
             dataChannel = null
@@ -401,14 +579,32 @@ class WebRtcManager(
                 Log.w(TAG, "Error closing DataChannel", e)
             }
         }
-        val oldPc = peerConnection
-        peerConnection = null
+
+        val oldPc: PeerConnection?
+        val oldPrewarmed: PeerConnection?
+        synchronized(pcLock) {
+            oldPc = peerConnection
+            peerConnection = null
+            if (!preservePrewarmedJoinPc) {
+                oldPrewarmed = prewarmedJoinPeerConnection
+                prewarmedJoinPeerConnection = null
+            } else {
+                oldPrewarmed = null
+            }
+        }
         try {
             oldPc?.close()
             oldPc?.dispose()
         } catch (e: Exception) {
             Log.w(TAG, "Error closing PeerConnection", e)
         }
+        try {
+            oldPrewarmed?.close()
+            oldPrewarmed?.dispose()
+        } catch (e: Exception) {
+            Log.w(TAG, "Error closing pre-warmed PeerConnection", e)
+        }
+
         if (clearCrypto) {
             cryptoManager.clear()
         }
@@ -426,6 +622,7 @@ class WebRtcManager(
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
             continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_ONCE
             bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
+            iceCandidatePoolSize = ICE_CANDIDATE_POOL_SIZE
         }
 
         val observer = object : PeerConnection.Observer {
@@ -470,6 +667,14 @@ class WebRtcManager(
             override fun onIceCandidate(candidate: IceCandidate?) {
                 if (candidate != null) {
                     gatheredCandidateCount++
+                    if (trickleIceActive && _connectionState.value !is WebRtcConnectionState.Connected) {
+                        val payload = IceCandidatePayload(
+                            sdpMid = candidate.sdpMid ?: "0",
+                            sdpMLineIndex = candidate.sdpMLineIndex,
+                            sdp = candidate.sdp
+                        )
+                        localIceCandidateCallback?.invoke(payload)
+                    }
                 }
             }
 
@@ -517,6 +722,8 @@ class WebRtcManager(
                     Log.d(TAG, "DataChannel state -> $state")
                     when (state) {
                         DataChannel.State.OPEN -> {
+                            trickleIceActive = false
+                            localIceCandidateCallback = null
                             _bufferedAmountFlow.value = currentBufferedAmount()
                             _connectionState.value = WebRtcConnectionState.Connected(
                                 role = currentRole,

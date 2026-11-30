@@ -31,6 +31,8 @@ class E2eeCryptoManager {
     companion object {
         const val FRAME_TYPE_CONTROL: Byte = 0x01
         const val FRAME_TYPE_FILE_CHUNK: Byte = 0x02
+        const val FRAME_TYPE_CHAT_MSG: Byte = 0x04
+        const val FRAME_TYPE_CHAT_STATE: Byte = 0x05
 
         private const val GCM_IV_LENGTH_BYTES = 12
         private const val GCM_TAG_LENGTH_BITS = 128
@@ -246,10 +248,27 @@ class E2eeCryptoManager {
      * Encrypts a UTF-8 JSON control message.
      * Wire format: [0x01][12-byte IV][ciphertext + 16-byte GCM tag]
      */
-    fun encryptControlJson(json: String): ByteArray {
+    fun encryptControlJson(json: String): ByteArray =
+        encryptTypedJsonFrame(FRAME_TYPE_CONTROL, json)
+
+    /**
+     * Encrypts a high-priority P2P chat message (`0x04` CHAT_MSG).
+     * Wire format: [0x04][12-byte IV][ciphertext + 16-byte GCM tag]
+     */
+    fun encryptChatMessageJson(json: String): ByteArray =
+        encryptTypedJsonFrame(FRAME_TYPE_CHAT_MSG, json)
+
+    /**
+     * Encrypts a high-priority P2P chat state packet (`0x05` CHAT_STATE: typing / read receipt).
+     * Wire format: [0x05][12-byte IV][ciphertext + 16-byte GCM tag]
+     */
+    fun encryptChatStateJson(json: String): ByteArray =
+        encryptTypedJsonFrame(FRAME_TYPE_CHAT_STATE, json)
+
+    private fun encryptTypedJsonFrame(frameType: Byte, json: String): ByteArray {
         val key = sessionKey ?: throw IllegalStateException("E2EE session key not established")
         val iv = ByteArray(GCM_IV_LENGTH_BYTES).also { secureRandom.nextBytes(it) }
-        val aad = byteArrayOf(FRAME_TYPE_CONTROL)
+        val aad = byteArrayOf(frameType)
 
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(GCM_TAG_LENGTH_BITS, iv))
@@ -257,7 +276,7 @@ class E2eeCryptoManager {
         val cipherText = cipher.doFinal(json.toByteArray(Charsets.UTF_8))
 
         val out = ByteBuffer.allocate(1 + iv.size + cipherText.size)
-        out.put(FRAME_TYPE_CONTROL)
+        out.put(frameType)
         out.put(iv)
         out.put(cipherText)
         return out.array()
@@ -304,16 +323,15 @@ class E2eeCryptoManager {
         val buffer = ByteBuffer.wrap(rawFrame)
         return when (val frameType = buffer.get()) {
             FRAME_TYPE_CONTROL -> {
-                val iv = ByteArray(GCM_IV_LENGTH_BYTES)
-                buffer.get(iv)
-                val cipherText = ByteArray(buffer.remaining())
-                buffer.get(cipherText)
+                DecryptedFrame.Control(decryptTypedJsonRemainder(buffer, key, FRAME_TYPE_CONTROL))
+            }
 
-                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_LENGTH_BITS, iv))
-                cipher.updateAAD(byteArrayOf(FRAME_TYPE_CONTROL))
-                val plainBytes = cipher.doFinal(cipherText)
-                DecryptedFrame.Control(String(plainBytes, Charsets.UTF_8))
+            FRAME_TYPE_CHAT_MSG -> {
+                DecryptedFrame.ChatMessageFrame(decryptTypedJsonRemainder(buffer, key, FRAME_TYPE_CHAT_MSG))
+            }
+
+            FRAME_TYPE_CHAT_STATE -> {
+                DecryptedFrame.ChatStateFrame(decryptTypedJsonRemainder(buffer, key, FRAME_TYPE_CHAT_STATE))
             }
 
             FRAME_TYPE_FILE_CHUNK -> {
@@ -348,6 +366,23 @@ class E2eeCryptoManager {
 
             else -> throw IllegalArgumentException("Unknown encrypted frame type: $frameType")
         }
+    }
+
+    private fun decryptTypedJsonRemainder(
+        buffer: ByteBuffer,
+        key: SecretKey,
+        frameType: Byte
+    ): String {
+        val iv = ByteArray(GCM_IV_LENGTH_BYTES)
+        buffer.get(iv)
+        val cipherText = ByteArray(buffer.remaining())
+        buffer.get(cipherText)
+
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_LENGTH_BITS, iv))
+        cipher.updateAAD(byteArrayOf(frameType))
+        val plainBytes = cipher.doFinal(cipherText)
+        return String(plainBytes, Charsets.UTF_8)
     }
 
     fun clear() {
@@ -393,5 +428,7 @@ class E2eeCryptoManager {
     sealed class DecryptedFrame {
         data class Control(val json: String) : DecryptedFrame()
         data class FileChunk(val fileId: String, val chunkIndex: Int, val data: ByteArray) : DecryptedFrame()
+        data class ChatMessageFrame(val json: String) : DecryptedFrame()
+        data class ChatStateFrame(val json: String) : DecryptedFrame()
     }
 }

@@ -32,6 +32,7 @@ object P2pSessionController {
             cryptoManager = E2eeCryptoManager()
             webRtcManager = WebRtcManager(appContext, cryptoManager)
             fileTransferManager = FileTransferManager(appContext, webRtcManager, cryptoManager)
+            webRtcManager.prewarmFactoryAsync()
             initialized = true
         }
     }

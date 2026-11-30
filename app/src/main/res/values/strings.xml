@@ -18,6 +18,7 @@
     <string name="grant_permission">Grant Media Access</string>
     <string name="grant_camera_permission">Grant Camera Permission</string>
     <string name="pick_via_system">Pick Files Without Permission</string>
+    <string name="tab_chat">Chat</string>
     <string name="tab_images">Images</string>
     <string name="tab_videos">Videos</string>
     <string name="tab_apks">APKs</string>

@@ -36,6 +36,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Android
+import androidx.compose.material.icons.rounded.ChatBubble
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Description
@@ -66,6 +67,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -85,6 +87,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.example.R
+import com.example.chat.ChatMessage
+import com.example.chat.ChatSkin
 import com.example.transfer.FormatUtils
 import com.example.transfer.MediaCategory
 import com.example.transfer.ShareableItem
@@ -92,9 +96,19 @@ import com.example.transfer.TransferDirection
 import com.example.transfer.TransferItem
 import com.example.transfer.TransferStatus
 import com.example.ui.MediaLibraryState
+import com.example.ui.screens.chat.ChatTabScreen
 import com.example.webrtc.PeerRole
 import com.example.webrtc.WebRtcConnectionState
 import kotlinx.coroutines.launch
+
+private enum class ShareTab(val title: String, val tagKey: String) {
+    CHAT("Chat", "chat"),
+    IMAGES("Images", "images"),
+    VIDEOS("Videos", "videos"),
+    APKS("APKs", "apks"),
+    DOCS("Docs", "docs"),
+    AUDIO("Audio", "audio")
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -104,6 +118,20 @@ fun FileSharingScreen(
     selectedItems: Map<String, ShareableItem>,
     transfers: List<TransferItem>,
     showTransfersSheet: Boolean,
+    chatMessages: List<ChatMessage> = emptyList(),
+    chatSkin: ChatSkin = ChatSkin.BEAMDROP_NATIVE,
+    unreadChatCount: Int = 0,
+    isPeerTyping: Boolean = false,
+    replyingToMessage: ChatMessage? = null,
+    clearChatOnDisconnect: Boolean = true,
+    onSelectChatSkin: (ChatSkin) -> Unit = {},
+    onToggleClearChatOnDisconnect: (Boolean) -> Unit = {},
+    onClearChatNow: () -> Unit = {},
+    onChatTabVisibilityChanged: (Boolean) -> Unit = {},
+    onChatInputChanged: (String) -> Unit = {},
+    onSendChatMessage: (String) -> Unit = {},
+    onSetReplyingToMessage: (ChatMessage?) -> Unit = {},
+    onChatAttachFiles: (List<Uri>) -> Unit = {},
     onToggleItem: (ShareableItem) -> Unit,
     onClearSelection: () -> Unit,
     onSendSelected: () -> Unit,
@@ -115,10 +143,17 @@ fun FileSharingScreen(
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
-    val categories = MediaCategory.entries
-    val pagerState = rememberPagerState(pageCount = { categories.size })
+    val tabs = ShareTab.entries
+    val pagerState = rememberPagerState(initialPage = 0, pageCount = { tabs.size })
 
     var showDisconnectConfirm by remember { mutableStateOf(false) }
+
+    LaunchedEffect(pagerState.currentPage) {
+        onChatTabVisibilityChanged(tabs[pagerState.currentPage] == ShareTab.CHAT)
+    }
+    DisposableEffect(Unit) {
+        onDispose { onChatTabVisibilityChanged(false) }
+    }
 
     BackHandler {
         showDisconnectConfirm = true
@@ -201,6 +236,15 @@ fun FileSharingScreen(
         }
     }
 
+    // Chat Paperclip / '+' File Attachment Picker
+    val chatAttachLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            onChatAttachFiles(uris)
+        }
+    }
+
     val selectedCount by remember(selectedItems) { derivedStateOf { selectedItems.size } }
     val selectedTotalBytes by remember(selectedItems) {
         derivedStateOf { selectedItems.values.sumOf { it.sizeBytes } }
@@ -261,40 +305,57 @@ fun FileSharingScreen(
                 }
             }
 
-            // 3. Dedicated 5-Tab PrimaryScrollableTabRow
+            // 3. Dedicated 6-Tab PrimaryScrollableTabRow (Chat + 5 Media Categories)
             PrimaryScrollableTabRow(
                 selectedTabIndex = pagerState.currentPage,
                 edgePadding = 12.dp,
                 containerColor = MaterialTheme.colorScheme.surface,
                 contentColor = MaterialTheme.colorScheme.primary
             ) {
-                categories.forEachIndexed { index, category ->
+                tabs.forEachIndexed { index, tab ->
                     val selected = pagerState.currentPage == index
+                    val showChatBadge = tab == ShareTab.CHAT && unreadChatCount > 0 && !selected
                     Tab(
                         selected = selected,
                         onClick = {
                             coroutineScope.launch { pagerState.animateScrollToPage(index) }
                         },
                         text = {
-                            Text(
-                                text = category.title,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Text(
+                                    text = tab.title,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (showChatBadge) {
+                                    Badge(
+                                        containerColor = MaterialTheme.colorScheme.tertiary,
+                                        contentColor = MaterialTheme.colorScheme.onTertiary,
+                                        modifier = Modifier.testTag("chat_tab_unread_badge")
+                                    ) {
+                                        Text(
+                                            text = if (unreadChatCount > 99) "99+" else "$unreadChatCount"
+                                        )
+                                    }
+                                }
+                            }
                         },
                         icon = {
                             Icon(
-                                imageVector = categoryIcon(category),
-                                contentDescription = category.title,
+                                imageVector = shareTabIcon(tab),
+                                contentDescription = tab.title,
                                 modifier = Modifier.size(18.dp)
                             )
                         },
-                        modifier = Modifier.testTag("tab_${category.name.lowercase()}")
+                        modifier = Modifier.testTag("tab_${tab.tagKey}")
                     )
                 }
             }
 
-            // 4. HorizontalPager for the 5 Media Categories
+            // 4. HorizontalPager for Chat + 5 Media Categories
             val pagerBottomPad = PaddingValues(
                 bottom = if (selectedCount > 0) 112.dp else 24.dp
             )
@@ -304,8 +365,27 @@ fun FileSharingScreen(
                     .fillMaxWidth()
                     .weight(1f)
             ) { page ->
-                when (categories[page]) {
-                    MediaCategory.IMAGES -> ImagesGridTab(
+                when (tabs[page]) {
+                    ShareTab.CHAT -> ChatTabScreen(
+                        messages = chatMessages,
+                        transfers = transfers,
+                        chatSkin = chatSkin,
+                        isPeerTyping = isPeerTyping,
+                        replyingTo = replyingToMessage,
+                        safetyFingerprint = fingerprint,
+                        isConnected = isConnected,
+                        clearChatOnDisconnect = clearChatOnDisconnect,
+                        onSelectChatSkin = onSelectChatSkin,
+                        onToggleClearOnDisconnect = onToggleClearChatOnDisconnect,
+                        onClearChatNow = onClearChatNow,
+                        onInputChanged = onChatInputChanged,
+                        onSendMessage = onSendChatMessage,
+                        onSetReplyingTo = onSetReplyingToMessage,
+                        onAttachFilesClick = { chatAttachLauncher.launch(arrayOf("*/*")) },
+                        onOpenTransfers = { onSetTransfersSheetVisible(true) }
+                    )
+
+                    ShareTab.IMAGES -> ImagesGridTab(
                         items = mediaState.images,
                         selectedIds = selectedItems.keys,
                         hasPermission = hasImagesPerm,
@@ -320,7 +400,7 @@ fun FileSharingScreen(
                         }
                     )
 
-                    MediaCategory.VIDEOS -> VideosGridTab(
+                    ShareTab.VIDEOS -> VideosGridTab(
                         items = mediaState.videos,
                         selectedIds = selectedItems.keys,
                         hasPermission = hasVideosPerm,
@@ -335,7 +415,7 @@ fun FileSharingScreen(
                         }
                     )
 
-                    MediaCategory.APKS -> ApksListTab(
+                    ShareTab.APKS -> ApksListTab(
                         items = mediaState.apks,
                         selectedIds = selectedItems.keys,
                         bottomPadding = pagerBottomPad,
@@ -348,7 +428,7 @@ fun FileSharingScreen(
                         }
                     )
 
-                    MediaCategory.DOCS -> DocsListTab(
+                    ShareTab.DOCS -> DocsListTab(
                         items = mediaState.docs,
                         selectedIds = selectedItems.keys,
                         bottomPadding = pagerBottomPad,
@@ -359,7 +439,7 @@ fun FileSharingScreen(
                         }
                     )
 
-                    MediaCategory.AUDIO -> AudioListTab(
+                    ShareTab.AUDIO -> AudioListTab(
                         items = mediaState.audio,
                         selectedIds = selectedItems.keys,
                         hasPermission = hasAudioPerm,
@@ -375,9 +455,10 @@ fun FileSharingScreen(
             }
         }
 
-        // 5. Floating Bottom Selection Bar (Multi-select across all 5 tabs)
+        // 5. Floating Bottom Selection Bar (Multi-select across file tabs; hidden on Chat tab so it never covers input bar)
+        val isOnChatTab = tabs[pagerState.currentPage] == ShareTab.CHAT
         AnimatedVisibility(
-            visible = selectedCount > 0,
+            visible = selectedCount > 0 && !isOnChatTab,
             enter = slideInVertically { it },
             exit = slideOutVertically { it },
             modifier = Modifier
@@ -849,10 +930,11 @@ private fun TransferProgressCard(item: TransferItem) {
     }
 }
 
-private fun categoryIcon(category: MediaCategory): ImageVector = when (category) {
-    MediaCategory.IMAGES -> Icons.Rounded.Image
-    MediaCategory.VIDEOS -> Icons.Rounded.VideoLibrary
-    MediaCategory.APKS -> Icons.Rounded.Android
-    MediaCategory.DOCS -> Icons.Rounded.Description
-    MediaCategory.AUDIO -> Icons.Rounded.LibraryMusic
+private fun shareTabIcon(tab: ShareTab): ImageVector = when (tab) {
+    ShareTab.CHAT -> Icons.Rounded.ChatBubble
+    ShareTab.IMAGES -> Icons.Rounded.Image
+    ShareTab.VIDEOS -> Icons.Rounded.VideoLibrary
+    ShareTab.APKS -> Icons.Rounded.Android
+    ShareTab.DOCS -> Icons.Rounded.Description
+    ShareTab.AUDIO -> Icons.Rounded.LibraryMusic
 }

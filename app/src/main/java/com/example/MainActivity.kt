@@ -74,6 +74,12 @@ fun BeamDropApp(
     val selectedItems by viewModel.selectedItems.collectAsStateWithLifecycle()
     val transfers by viewModel.transfers.collectAsStateWithLifecycle()
     val showTransfersSheet by viewModel.showTransfersSheet.collectAsStateWithLifecycle()
+    val chatMessages by viewModel.chatMessages.collectAsStateWithLifecycle()
+    val chatSkin by viewModel.chatSkin.collectAsStateWithLifecycle()
+    val unreadChatCount by viewModel.unreadChatCount.collectAsStateWithLifecycle()
+    val isPeerTyping by viewModel.isPeerTyping.collectAsStateWithLifecycle()
+    val replyingToMessage by viewModel.replyingToMessage.collectAsStateWithLifecycle()
+    val clearChatOnDisconnect by viewModel.clearChatOnDisconnect.collectAsStateWithLifecycle()
     val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
 
     var showSettingsSheet by remember { mutableStateOf(false) }
@@ -139,6 +145,7 @@ fun BeamDropApp(
                 AppScreen.PIN_JOIN -> PinJoinScreen(
                     pairingState = pinPairingState,
                     settings = settings,
+                    onPrewarmJoin = viewModel::prewarmJoinSession,
                     onConnectPin = viewModel::connectWithPin,
                     onRetryReset = viewModel::resetPinJoinToIdle,
                     onBack = viewModel::navigateBack
@@ -184,6 +191,20 @@ fun BeamDropApp(
                     selectedItems = selectedItems,
                     transfers = transfers,
                     showTransfersSheet = showTransfersSheet,
+                    chatMessages = chatMessages,
+                    chatSkin = chatSkin,
+                    unreadChatCount = unreadChatCount,
+                    isPeerTyping = isPeerTyping,
+                    replyingToMessage = replyingToMessage,
+                    clearChatOnDisconnect = clearChatOnDisconnect,
+                    onSelectChatSkin = viewModel::setChatSkin,
+                    onToggleClearChatOnDisconnect = viewModel::setClearChatOnDisconnect,
+                    onClearChatNow = viewModel::clearChatHistory,
+                    onChatTabVisibilityChanged = viewModel::setChatTabVisible,
+                    onChatInputChanged = viewModel::onChatInputChanged,
+                    onSendChatMessage = viewModel::sendChatMessage,
+                    onSetReplyingToMessage = viewModel::setReplyingToMessage,
+                    onChatAttachFiles = viewModel::sendChatAttachedFiles,
                     onToggleItem = viewModel::toggleItemSelection,
                     onClearSelection = viewModel::clearSelection,
                     onSendSelected = viewModel::sendSelectedFiles,

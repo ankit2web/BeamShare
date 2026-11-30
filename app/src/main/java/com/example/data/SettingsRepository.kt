@@ -3,9 +3,11 @@ package com.example.data
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.chat.ChatSkin
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import java.net.URI
@@ -28,6 +30,8 @@ class SettingsRepository(private val context: Context) {
 
         private val KEY_TOPIC_SECRET = stringPreferencesKey("topic_secret")
         private val KEY_NTFY_SERVER_URL = stringPreferencesKey("ntfy_server_url")
+        private val KEY_CHAT_SKIN = stringPreferencesKey("chat_skin")
+        private val KEY_CLEAR_CHAT_ON_DISCONNECT = booleanPreferencesKey("clear_chat_on_disconnect")
         private const val SECRET_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
     }
 
@@ -40,6 +44,26 @@ class SettingsRepository(private val context: Context) {
             topicSecret = savedSecret.ifBlank { DEFAULT_TOPIC_SECRET },
             ntfyServerUrl = normalizeServerUrlOrDefault(savedUrl)
         )
+    }
+
+    val chatSkinFlow: Flow<ChatSkin> = context.beamDropDataStore.data.map { prefs ->
+        ChatSkin.fromStorageKey(prefs[KEY_CHAT_SKIN])
+    }
+
+    val clearChatOnDisconnectFlow: Flow<Boolean> = context.beamDropDataStore.data.map { prefs ->
+        prefs[KEY_CLEAR_CHAT_ON_DISCONNECT] ?: true
+    }
+
+    suspend fun saveChatSkin(skin: ChatSkin) {
+        context.beamDropDataStore.edit { prefs ->
+            prefs[KEY_CHAT_SKIN] = skin.name
+        }
+    }
+
+    suspend fun saveClearChatOnDisconnect(clearOnDisconnect: Boolean) {
+        context.beamDropDataStore.edit { prefs ->
+            prefs[KEY_CLEAR_CHAT_ON_DISCONNECT] = clearOnDisconnect
+        }
     }
 
     suspend fun saveSettings(topicSecret: String, ntfyServerUrl: String): Result<SignalingSettings> {

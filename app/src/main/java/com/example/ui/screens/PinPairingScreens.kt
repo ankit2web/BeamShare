@@ -23,6 +23,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.HourglassEmpty
@@ -220,6 +221,7 @@ fun PinHostScreen(
 fun PinJoinScreen(
     pairingState: PinPairingState,
     settings: SignalingSettings,
+    onPrewarmJoin: () -> Unit,
     onConnectPin: (String) -> Unit,
     onRetryReset: () -> Unit,
     onBack: () -> Unit
@@ -227,10 +229,12 @@ fun PinJoinScreen(
     BackHandler(onBack = onBack)
 
     var enteredPin by remember { mutableStateOf("") }
+    var hasPrewarmed by remember { mutableStateOf(false) }
     val focusRequester = remember { FocusRequester() }
     val isConnecting = pairingState.phase == PinPairingPhase.WAITING_FOR_PEER ||
-        pairingState.phase == PinPairingPhase.EXCHANGING_KEYS ||
-        pairingState.phase == PinPairingPhase.ESTABLISHING_TUNNEL
+        pairingState.phase == PinPairingPhase.PIN_MATCHED ||
+        pairingState.phase == PinPairingPhase.ICE_PUNCHING ||
+        pairingState.phase == PinPairingPhase.TUNNEL_READY
 
     LaunchedEffect(pairingState.phase) {
         if (pairingState.phase == PinPairingPhase.IDLE) {
@@ -304,6 +308,12 @@ fun PinJoinScreen(
                                 if (!isConnecting) {
                                     val digits = raw.filter { it.isDigit() }.take(4)
                                     enteredPin = digits
+                                    if (digits.length == 3 && !hasPrewarmed) {
+                                        hasPrewarmed = true
+                                        onPrewarmJoin()
+                                    } else if (digits.length < 3) {
+                                        hasPrewarmed = false
+                                    }
                                     if (digits.length == 4) {
                                         onConnectPin(digits)
                                     }
@@ -403,13 +413,32 @@ private fun PinStatusFeedbackBlock(
 ) {
     when (pairingState.phase) {
         PinPairingPhase.WAITING_FOR_PEER,
-        PinPairingPhase.EXCHANGING_KEYS,
-        PinPairingPhase.ESTABLISHING_TUNNEL -> {
+        PinPairingPhase.PIN_MATCHED,
+        PinPairingPhase.ICE_PUNCHING,
+        PinPairingPhase.TUNNEL_READY -> {
+            val isReady = pairingState.phase == PinPairingPhase.TUNNEL_READY
             val statusLabel = when (pairingState.phase) {
                 PinPairingPhase.WAITING_FOR_PEER -> "Waiting for peer..."
-                PinPairingPhase.EXCHANGING_KEYS -> "Exchanging keys..."
-                PinPairingPhase.ESTABLISHING_TUNNEL -> "Establishing P2P tunnel..."
+                PinPairingPhase.PIN_MATCHED -> {
+                    val ms = pairingState.matchLatencyMs
+                    if (ms != null) "PIN matched (${ms}ms)" else "PIN matched"
+                }
+                PinPairingPhase.ICE_PUNCHING -> "ICE punching..."
+                PinPairingPhase.TUNNEL_READY -> {
+                    val totalMs = pairingState.totalLatencyMs
+                    if (totalMs != null) "Tunnel Ready (${totalMs}ms)" else "Tunnel Ready"
+                }
                 else -> ""
+            }
+            val pillAccent = if (isReady) {
+                MaterialTheme.colorScheme.tertiary
+            } else {
+                MaterialTheme.colorScheme.primary
+            }
+            val pillContainer = if (isReady) {
+                MaterialTheme.colorScheme.tertiary.copy(alpha = 0.18f)
+            } else {
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)
             }
 
             Column(
@@ -419,8 +448,8 @@ private fun PinStatusFeedbackBlock(
             ) {
                 Surface(
                     shape = RoundedCornerShape(50),
-                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                    color = pillContainer,
+                    border = BorderStroke(1.dp, pillAccent.copy(alpha = 0.5f)),
                     modifier = Modifier.testTag("pin_status_pill")
                 ) {
                     Row(
@@ -428,17 +457,40 @@ private fun PinStatusFeedbackBlock(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        CircularProgressIndicator(
-                            strokeWidth = 2.5.dp,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(16.dp)
-                        )
+                        if (isReady) {
+                            Icon(
+                                imageVector = Icons.Rounded.CheckCircle,
+                                contentDescription = null,
+                                tint = pillAccent,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        } else {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.5.dp,
+                                color = pillAccent,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
                         Text(
                             text = statusLabel,
                             style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.primary
+                            color = pillAccent
                         )
                     }
+                }
+
+                if (pairingState.phase == PinPairingPhase.ICE_PUNCHING && pairingState.matchLatencyMs != null) {
+                    Text(
+                        text = buildString {
+                            append("PIN matched (${pairingState.matchLatencyMs}ms)")
+                            if (pairingState.iceCandidatesSent > 0) {
+                                append(" • ${pairingState.iceCandidatesSent} ICE trickled")
+                            }
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.testTag("pin_substatus_label")
+                    )
                 }
 
                 if (pairingState.safetyFingerprint.isNotBlank()) {
